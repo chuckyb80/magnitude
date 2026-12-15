@@ -867,11 +867,12 @@ impl BlockSublayers<'_> {
                         (FeedForwardTopology::Routed(topology), FeedForwardNumbers::Routed(numbers))
                     }
                     FeedForward::GeneralRouted(operator) => {
-                        if let Some(SublayerSource::Mix(_)) = sublayer.input {
-                            return Err("a general routed feed-forward over low-rank streams".into());
-                        }
-                        let shape =
-                            GeneralRoutedShape::of(hidden, operator).map_err(|error| error.to_string())?;
+                        let shape = GeneralRoutedShape::of_with_media(
+                            hidden,
+                            operator,
+                            load.vision().is_some(),
+                        )
+                        .map_err(|error| error.to_string())?;
                         let post_norm = post_norm(sublayer.output, output_scales.feed_forward);
                         let (topology, numbers) =
                             general_split(load, scope, &shape, operator.input_basis, post_norm, bank)?;
@@ -1324,6 +1325,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
         constants: &mut Vec<GraphConstant>,
         split: Option<Split<'_>>,
         operand: Option<routed_graph::OperandOut<'_, G::Forms>>,
+        media_mask: Option<&WorkflowTensor>,
     ) -> Result<FeedForwardOutput, GraphError> {
         let FeedForwardGraph { entries, bank } = feed_forward;
         let (planned, rows, scope) = (self.weights, &self.numbers.rows, self.scope(1));
@@ -1429,16 +1431,6 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                 Some(FeedForwardNumbers::GeneralRouted(numbers)),
                 FeedForwardEntries::GeneralRouted(entries),
             ) => {
-                let routed = |graph: &mut G,
-                              weights: &mut Vec<(WeightPort, NativePort)>,
-                              constants: &mut Vec<GraphConstant>,
-                              input: Option<&WorkflowTensor>,
-                              sum| {
-                    general_routed(
-                        graph, entries, bank, topology, numbers, planned, scope, weights, constants, input, sum, rows,
-                        epsilon, split,
-                    )
-                };
                 return match read {
                     None | Some(ReadTopology::Norm) => {
                         let sum = if topology.post_norm.is_some() {
@@ -1446,8 +1438,23 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                         } else {
                             RoutedSum::Residual
                         };
-                        let (output, sequence) =
-                            routed(graph, weights, constants, carry.as_ref().map(|c| &c.rows), sum)?;
+                        let (output, sequence) = general_routed(
+                            graph,
+                            entries,
+                            bank,
+                            topology,
+                            numbers,
+                            planned,
+                            scope,
+                            weights,
+                            constants,
+                            carry.as_ref().map(|c| &c.rows),
+                            sum,
+                            rows,
+                            epsilon,
+                            split,
+                            media_mask,
+                        )?;
                         let output = match (front, &topology.post_norm, entries.tail) {
                             (true, _, _) | (false, None, None) => output,
                             (
@@ -1530,14 +1537,102 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
                                 constants,
                                 front,
                                 |graph, weights, constants, input| {
-                                    routed(graph, weights, constants, Some(input), RoutedSum::Branch)
+                                    general_routed(
+                                        graph,
+                                        entries,
+                                        bank,
+                                        topology,
+                                        numbers,
+                                        planned,
+                                        scope,
+                                        weights,
+                                        constants,
+                                        Some(input),
+                                        RoutedSum::Branch,
+                                        rows,
+                                        epsilon,
+                                        split,
+                                        media_mask,
+                                    )
                                 },
                             )?;
                             Ok(FeedForwardOutput { carry, step_inputs, mixed_input: None })
                         }
                         None => Err("a Sinkhorn general routed layer reads no residual carry".into()),
                     },
-                    Some(ReadTopology::Mix { .. }) => Err("a general routed feed-forward over low-rank streams".into()),
+                    Some(read @ ReadTopology::Mix { .. }) => {
+                        let carry = carry
+                            .as_ref()
+                            .ok_or("a low-rank general routed layer reads no residual carry")?;
+                        let mut split = split;
+                        let is_combine = matches!(split, Some(Split::Combine(..)));
+                        let sublayer_read = match &mut split {
+                            Some(Split::Combine(back, _)) => self.crossed_read(
+                                read,
+                                carry,
+                                back.crossing.join.as_ref(),
+                                back.crossing.pre.as_ref(),
+                            )?,
+                            Some(Split::Front(crossing)) => {
+                                let sublayer_read =
+                                    self.read(graph, read, streams, 1, carry, weights, constants)?;
+                                store_crossed_read(
+                                    graph,
+                                    &sublayer_read,
+                                    crossing.join.as_mut(),
+                                    crossing.pre.as_mut(),
+                                )?;
+                                sublayer_read
+                            }
+                            None => self.read(graph, read, streams, 1, carry, weights, constants)?,
+                        };
+                        let mixed_input = (!is_combine).then(|| sublayer_read.input.clone());
+                        let (output, step_inputs) = general_routed(
+                            graph,
+                            entries,
+                            bank,
+                            topology,
+                            numbers,
+                            planned,
+                            scope,
+                            weights,
+                            constants,
+                            (!is_combine).then_some(&sublayer_read.input),
+                            RoutedSum::Branch,
+                            rows,
+                            epsilon,
+                            split,
+                            media_mask,
+                        )?;
+                        if front {
+                            return Ok(FeedForwardOutput {
+                                carry: carry.clone(),
+                                step_inputs,
+                                mixed_input,
+                            });
+                        }
+                        let entry = streams
+                            .ok_or("a low-rank join without its entry")?
+                            .join;
+                        let joined = stream_join(
+                            graph,
+                            entry,
+                            self.streams_geometry()?.clone(),
+                            &carry.rows,
+                            &output,
+                            sublayer_read
+                                .join
+                                .values
+                                .as_ref()
+                                .ok_or("a low-rank site without its join values")?,
+                            rows.clone(),
+                        )?;
+                        Ok(FeedForwardOutput {
+                            carry: ResidualCarry { rows: joined, pre: sublayer_read.pre },
+                            step_inputs,
+                            mixed_input,
+                        })
+                    }
                 };
             }
             (
@@ -1672,6 +1767,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
         residual: WorkflowTensor,
         weights: &mut Vec<(WeightPort, NativePort)>,
         constants: &mut Vec<GraphConstant>,
+        media_mask: Option<&WorkflowTensor>,
     ) -> Result<(WorkflowTensor, Option<NGramStepPorts>), GraphError> {
         let (topology, numbers, entries) = match (&self.topology.ngram, &self.numbers.ngram, entries) {
             (None, None, None) => return Ok((residual, None)),
@@ -1689,6 +1785,7 @@ impl<W: PlannedWeights + ?Sized> SublayerGraph<'_, W> {
             constants,
             &residual,
             block.bank.as_ref().map(|bank| &bank.controls),
+            media_mask,
         )?;
         let NGramPorts { bank, step, controls } = ports;
         block.join_ngram(bank, controls)?;

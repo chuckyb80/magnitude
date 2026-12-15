@@ -33,6 +33,7 @@ use super::{Shared, Step};
 use magnitude_cost_model::{ExpertLines, SiteLines};
 use crate::experts::directory::{MissCurve, Point};
 use crate::experts::interest::{Launched, Ledger, Told};
+use crate::experts::staging::Staged;
 use crate::experts::yielding::Yielding;
 use magnitude_kernels::constants;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -251,6 +252,11 @@ pub(super) struct Residency {
     pub(super) link: LinkMover,
     /// A resize asked, waiting until nothing moves a record.
     pub(super) asked: Option<Asked>,
+    /// True between `Ask::BeginRehome` and `Ask::CommitRehome`: pauses all
+    /// background promotions, covers, and landings while the owner thread
+    /// performs physical slab permutations / H2D copies / disk imports outside
+    /// `NoBlockingAllocationGuard`.
+    pub(super) rehoming: bool,
     /// When residency opened, and whether the host tier keeps every expert
     /// (`Directory::tier_complete`), as last published.
     pub(super) opened: Instant,
@@ -752,6 +758,20 @@ impl Residency {
                 ) {
                     tracing::info!("expert engagement (request {}): {line}", request.0);
                     tracing::info!("expert landings (request {}): {}", request.0, self.shared.landings.line());
+                    let ov = self.core.overflow.take_request_summary();
+                    if ov.capacity_entries > 0 || ov.hits > 0 || ov.captures > 0 || ov.warmed > 0 {
+                        tracing::info!(
+                            "expert host_overflow (request {}): hits={} captures={} warmed={} bytes_saved={} held={}/{} bytes_held={}",
+                            request.0,
+                            ov.hits,
+                            ov.captures,
+                            ov.warmed,
+                            ov.bytes_saved,
+                            ov.held_entries,
+                            ov.capacity_entries,
+                            ov.bytes_held,
+                        );
+                    }
                     let (issued, adopted, evicted, unused, evicted_reread, evicted_reread_bytes) =
                         self.scratch.take_proactive_summary();
                     tracing::info!(
@@ -806,6 +826,9 @@ impl Residency {
         // `learn_told` or `telemetry.judged` backlog.
         if let Some(asked) = self.asked.take().or_else(|| self.shared.resizing.asked().map(Asked::taken)) {
             return self.serve_resize(asked, turn, copier);
+        }
+        if self.rehoming {
+            return false;
         }
         // Drain `Told` events (`DraftWindow`, `Began`, `Completed`) before
         // `promote` (`LinkMover::advance`) so Path 0 immediately sees fresh
@@ -875,7 +898,11 @@ impl Residency {
             }
             let scratch = &self.scratch;
             let stack_visits = self.core.stack_visits.clone();
-            self.prefetch.cover(&mut self.core, &self.shared, |staged| {
+            let idle = self.shared.steps.idle();
+            if !idle {
+                self.prefetch.cancel_overflow_warms();
+            }
+            self.prefetch.cover(&mut self.core, &self.shared, idle, |staged| {
                 stack_visits[staged.0].iter().any(|&visit| scratch.carries((visit, staged.1)))
             });
             for staged in self.scratch.awaited(&self.core) {
@@ -945,6 +972,9 @@ impl Residency {
     /// so `HINT_LEADS=2` hints dispatch PCIe DMA within microseconds instead
     /// of waiting for `Residency::keep`'s background `TURN`.
     pub(super) fn rings(&mut self, shared: &Arc<Shared>, served: &[Step], mut freed: bool, copier: Option<&Copier>) -> bool {
+        if self.rehoming {
+            return false;
+        }
         if self.core.directory.all_groups_whole() {
             return self.learn_told();
         }
@@ -1044,6 +1074,35 @@ impl Residency {
     /// read again under the steps' lock), so none is graced for a group's
     /// own step. Under the steps' lock: a check, a map store and a state
     /// change a victim.
+    /// Capture `Host::Kept` victim records into pageable `HostOverflow` before
+    /// `refill_with` unmaps and frees them (~35 µs memcpy, outside `steps` lock).
+    fn capture_to_overflow(&self, victims: &[Vec<(u32, Staged)>]) {
+        if !self.core.overflow.active() {
+            return;
+        }
+        for (group, records) in victims.iter().enumerate() {
+            let Some(tier_tensors) = self.core.groups[group].tier.as_ref() else {
+                continue;
+            };
+            for &(record, staged) in records {
+                if !self.core.directory.in_bank(staged.0, staged.1)
+                    && self.core.overflow.wants_capture(group, staged)
+                {
+                    // SAFETY: `victims` are unheld `Host::Kept` records chosen in
+                    // this residency turn before `refill_with` unmaps them, so
+                    // their resident bytes are complete and immutable. Skip any
+                    // slab whose compaction copy (`AdoptFence`) is still in flight
+                    // so we never block inside `NoBlockingAllocationGuard`.
+                    if let Some(payload) = unsafe {
+                        crate::experts::overflow::HostOverflow::try_copy_from_tier(tier_tensors, record)
+                    } {
+                        self.core.overflow.insert(group, staged, Arc::new(payload), false);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn refill_tier(&mut self) -> bool {
         let steps = &self.shared.steps;
         let directory = &mut self.core.directory;
@@ -1054,6 +1113,8 @@ impl Residency {
         if victims.iter().all(Vec::is_empty) {
             return false;
         }
+        self.capture_to_overflow(&victims);
+        let directory = &mut self.core.directory;
         let evicted_records: Vec<(usize, usize)> = victims
             .iter()
             .enumerate()
@@ -1098,6 +1159,8 @@ impl Residency {
         if victims.iter().all(Vec::is_empty) {
             return freed;
         }
+        self.capture_to_overflow(&victims);
+        let directory = &mut self.core.directory;
         let evicted_records: Vec<(usize, usize)> = victims
             .iter()
             .enumerate()
@@ -1345,6 +1408,7 @@ impl Residency {
                 shared.sites_served.store(words.served, std::sync::atomic::Ordering::Release);
                 for (index, (policy, layer)) in policies.iter().zip(&words.layers).enumerate() {
                     shared.telemetry.whole(index, layer.whole);
+                    shared.telemetry.set_resolved(index, layer.resolved);
                     policy.store(constants::POLICY_WHOLE as usize, i32::from(layer.whole));
                     policy.store(constants::POLICY_RESOLVED as usize, i32::from(layer.resolved));
                     policy.store(constants::POLICY_HOME as usize, layer.home);
@@ -1437,10 +1501,10 @@ impl Residency {
             .iter()
             .enumerate()
             .map(|(index, layer)| {
-                let dma_mode = match (has_decode_dma, layer.draft) {
-                    (false, _) => DecodeDmaMode::Disabled,
-                    (true, true) => DecodeDmaMode::BankOnly,
-                    (true, false) => DecodeDmaMode::Layer,
+                let dma_mode = match (has_decode_dma, layer.draft, layer.direct_tier) {
+                    (false, _, _) => DecodeDmaMode::Disabled,
+                    (true, true, _) | (true, false, true) => DecodeDmaMode::BankOnly,
+                    (true, false, false) => DecodeDmaMode::Layer,
                 };
                 let adjusted = priced.as_ref().map(|lines| decode_dma_lines(lines[index], copy.as_ref(), dma_mode));
                 let site = match (&layer.site, adjusted.as_ref().and_then(|lines| lines.host.cpu.as_ref())) {
@@ -1576,111 +1640,7 @@ fn classify_link_stage_hit(chosen: &mut crate::experts::interest::Chosen, link_l
 
 /// Whether a layer and its owning bank run decode-miss CE DMA (`DecodeFront ->
 /// DMA -> DecodeBack`) beside decode steps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DecodeDmaMode {
-    /// Neither this layer nor any other layer in the bank runs decode DMA
-    /// (for example on Windows WDDM). In-place zero-copy reads and CPU-site
-    /// must be priced against actual in-place link costs, never suppressed by
-    /// hypothetical CE DMA.
-    Disabled,
-    /// The bank runs decode DMA on target layers, while this layer (such as a
-    /// draft layer) reads in place. Shared `HostRam` bus contention is still
-    /// governed by hardware PCIe DMA, so DMA-priced suppression applies here.
-    BankOnly,
-    /// This layer runs decode DMA (`DecodeFront -> DMA -> DecodeBack`).
-    Layer,
-}
-
-/// Layer `lines` as the assignment prices them beside `copy`:
-/// - When `copy` measured concurrent `DMA ∥ CPU` host-RAM throughput
-///   (`copy.concurrent_host_byte_seconds`), record the per-record joint bus
-///   time (`lines.host.joint_memory`, clamped at `lines.host.memory`) so
-///   [`ExpertLines::policy`] and [`ExpertLines::serve`] account for shared
-///   `HostRam` contention.
-/// - Where the transport lands the layer's misses by DMA beside the step
-///   (`DecodeDmaMode::Layer`), a miss is read from the bank once its copy lands,
-///   so its link line is the copy's transfer plus a resident read where that
-///   is cheaper than reading in place.
-/// - On non-splitting discrete-tier layers while the bank still runs decode DMA
-///   (`DecodeDmaMode::BankOnly`, e.g. draft layers), shared `HostRam` bus
-///   contention is still governed by the hardware PCIe DMA link: when DMA-priced
-///   contention suppresses CPU-site (`effective_cpu().is_none()`), clear
-///   `lines.host.cpu` so CPU-site is suppressed on all discrete-tier layers
-///   rather than falling back to contended CPU-site against slower SM zero-copy.
-/// - When the entire bank has decode DMA disabled (`DecodeDmaMode::Disabled`,
-///   e.g. Windows WDDM), never suppress `lines.host.cpu` using hypothetical CE
-///   DMA pricing; evaluate CPU-site honestly against actual in-place zero-copy.
-fn decode_dma_lines(mut lines: ExpertLines, copy: Option<&crate::assessment::TierCopyCosts>, mode: DecodeDmaMode) -> ExpertLines {
-    let Some(copy) = copy else {
-        return lines;
-    };
-    if let (Some(mem), Some(joint_bs)) = (lines.host.memory, copy.concurrent_host_byte_seconds) {
-        let joint_seconds = lines.host.record_bytes as f64 * joint_bs;
-        if joint_seconds.is_finite() && joint_seconds > 0.0 {
-            let joint_ns = magnitude_cost_model::Nanoseconds::saturating(joint_seconds);
-            lines.host.joint_memory = Some(joint_ns.max(mem));
-        }
-    }
-    let dma_ns = copy.transfer.transfer_seconds(lines.host.record_bytes as f64) * 1e9;
-    let contended_dma_ns = copy
-        .concurrent_dma_byte_seconds
-        .map(|bs| lines.host.record_bytes as f64 * bs * 1e9)
-        .filter(|ns| ns.is_finite() && *ns > 0.0)
-        .map(|ns| ns.max(dma_ns));
-    let mut dma_priced = lines;
-    let zc_ns = copy
-        .routed_zerocopy_byte_seconds
-        .filter(|bs| bs.is_finite() && *bs > 0.0)
-        .map_or(lines.gpu.link.weights.get(), |bs| {
-            (lines.host.record_bytes as f64 * bs * 1e9).max(lines.gpu.link.weights.get())
-        });
-    if zc_ns > lines.gpu.link.weights.get() {
-        if let Ok(ns) = magnitude_cost_model::Nanoseconds::try_from(zc_ns.round() as u32) {
-            lines.gpu.link.weights = ns;
-            dma_priced.gpu.link.weights = ns;
-        }
-    }
-    let landed_ns = dma_ns + lines.gpu.resident.weights.get();
-    let uses_dma_link = landed_ns.is_finite() && landed_ns > 0.0 && landed_ns < zc_ns;
-    if uses_dma_link {
-        if let Ok(ns) = magnitude_cost_model::Nanoseconds::try_from(landed_ns.round() as u32) {
-            dma_priced.gpu.link.weights = ns;
-        }
-    }
-    if (uses_dma_link || copy.concurrent_host_byte_seconds.is_some())
-        && dma_ns.is_finite()
-        && dma_ns > 0.0
-    {
-        if let Ok(dma) = magnitude_cost_model::Nanoseconds::try_from(dma_ns.round() as u32) {
-            dma_priced.gpu.baseline_dma = Some(match dma_priced.gpu.baseline_dma {
-                Some(prev) => prev.min(dma),
-                None => dma,
-            });
-        }
-    }
-    if let Some(contended_dma_ns) = contended_dma_ns {
-        let contended_ns = if uses_dma_link {
-            contended_dma_ns + dma_priced.gpu.resident.weights.get()
-        } else {
-            dma_priced.gpu.link.weights.get() + (contended_dma_ns - dma_ns).max(0.0)
-        };
-        let contended_ns = contended_ns.max(dma_priced.gpu.link.weights.get());
-        dma_priced.gpu.contended_link = Some(magnitude_cost_model::Nanoseconds::saturating(contended_ns * 1e-9));
-        let in_place_contended = (lines.gpu.link.weights.get() + (contended_dma_ns - dma_ns).max(0.0))
-            .max(lines.gpu.link.weights.get());
-        lines.gpu.contended_link = Some(magnitude_cost_model::Nanoseconds::saturating(in_place_contended * 1e-9));
-    }
-    match mode {
-        DecodeDmaMode::Layer => dma_priced,
-        DecodeDmaMode::BankOnly => {
-            if dma_priced.effective_cpu().is_none() {
-                lines.host.cpu = None;
-            }
-            lines
-        }
-        DecodeDmaMode::Disabled => lines,
-    }
-}
+use crate::assessment::{decode_dma_lines, DecodeDmaMode};
 
 #[cfg(test)]
 mod tests {

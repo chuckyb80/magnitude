@@ -270,6 +270,20 @@ impl ResidentTarget {
         }
     }
 
+    /// Host lines of this target's streamed expert bank, if any.
+    pub fn expert_bank_lines(&self) -> Option<std::sync::Arc<[crate::assessment::BankLines]>> {
+        self.bank.as_ref().map(|bank| bank.lines())
+    }
+
+    /// Apply a [`crate::LoadMeasures`] snapshot (`tier_copy`, `price`,
+    /// `device_convert`) to this target's streamed expert bank, if any.
+    pub fn apply_expert_bank_measures(&self, measures: &crate::LoadMeasures) -> Result<(), String> {
+        if let Some(bank) = &self.bank {
+            bank.apply_measures(measures)?;
+        }
+        Ok(())
+    }
+
     /// Every allocation the target holds: its expert bank's and its
     /// resident imports' ([`Self::imports`]).
     pub(crate) fn storage_bytes(&self) -> Result<u64, &'static str> {
@@ -988,11 +1002,12 @@ mod tests {
             Rc::new(device.clone()),
         )
         .expect("DeviceReader");
-        let ledgers_scope = Ledgers::for_mesh_rank();
-        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in(
+        let ledgers_scope = Ledgers::new();
+        let (ledgers, reading) = reader.read_opened(DeviceLedgers::open_in_rank(
             &ledgers_scope,
             &device,
             Arc::new(LoadShape { stores: Vec::new() }),
+            0,
         ));
         let _owner = ledgers.changes().own();
         let pools =

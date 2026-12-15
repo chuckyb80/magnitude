@@ -8,7 +8,7 @@
 //! shape: every path is created between nodes it issued, and an executor's
 //! placements name only the access paths created for that executor.
 
-use crate::kind::{Kind, KindReport, NativeKind};
+use crate::kind::{Kind, KindMemory, KindReport, NativeKind};
 use crate::placement::Contract;
 use crate::processors::{HostNode, Processors};
 use crate::selector::ExecutorSelector;
@@ -155,10 +155,21 @@ pub enum ReportedBy {
     /// `DedicatedSystemMemory` together: the memory the OS does not manage
     /// that it reports as the adapter's.
     DxgiDedicatedMemory,
+    /// DXGI `DXGI_ADAPTER_DESC1::SharedSystemMemory`: WDDM's static ceiling
+    /// on non-local (shared GPU / system) host memory mappable by the adapter
+    /// (typically 50% of system RAM).
+    DxgiSharedSystemMemory,
+    /// Linux DRM sysfs `mem_info_vram_total` (e.g. AMD `amdgpu` BIOS UMA
+    /// carve-out excluded from `/proc/meminfo` `MemTotal`).
+    LinuxDrmVramTotal,
     /// DXGI `IDXGIAdapter3::QueryVideoMemoryInfo(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`:
     /// WDDM's per-process local video memory budget (and remaining headroom
     /// `Budget - CurrentUsage`) on Windows.
     DxgiLocalBudget,
+    /// DXGI `IDXGIAdapter3::QueryVideoMemoryInfo(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)`:
+    /// WDDM's per-process non-local (shared GPU / system) video memory budget
+    /// headroom (`Budget - CurrentUsage`) on Windows.
+    DxgiNonLocalBudget,
     /// The filesystem's size (`statvfs` blocks, `GetDiskFreeSpaceExW`
     /// total).
     FilesystemSize,
@@ -357,7 +368,11 @@ impl Limits {
     /// Where it cannot report them: such an executor is unavailable
     /// (`Availability::Unavailable`), so nothing plans for or opens it.
     pub fn allocations(&self) -> NativeAllocations {
-        self.allocations.clone().unwrap_or_else(|error| panic!("invariant violated: the allocations of an unavailable executor are read: {error}"))
+        let mut allocations = self.allocations.clone().unwrap_or_else(|error| {
+            panic!("invariant violated: the allocations of an unavailable executor are read: {error}")
+        });
+        allocations.max_allocation = allocations.max_allocation.min(self.max_allocation.bytes());
+        allocations
     }
 }
 
@@ -371,11 +386,16 @@ pub struct NativeAllocations {
     /// What it rounds each allocation's bytes up to, at least 1 (CUDA's
     /// allocation granularity, `cuMemGetAllocationGranularity`).
     pub granularity: u64,
+    /// The largest single allocation the device permits
+    /// (`Limits::max_allocation.bytes()`, e.g. Vulkan `maxMemoryAllocationSize`
+    /// such as 4 GiB - 4 on Linux RADV or 2 GiB on Windows AMD); `u64::MAX`
+    /// when unbounded.
+    pub max_allocation: u64,
 }
 
 impl NativeAllocations {
-    /// An API that bounds no count and rounds nothing.
-    pub const EXACT: Self = Self { least: 0, granularity: 1 };
+    /// An API that bounds no count, rounds nothing, and imposes no single-allocation cap.
+    pub const EXACT: Self = Self { least: 0, granularity: 1, max_allocation: u64::MAX };
 }
 
 /// What bounds an executor's single allocation.
@@ -621,6 +641,10 @@ pub enum GrantKind {
     DeviceUnopened,
     /// Device's own dedicated memory, queried only through an opened executor (CUDA discrete).
     DeviceOpened,
+    /// Discrete GPU's driver-capped non-local / shared host-RAM aperture
+    /// (Windows WDDM `NON_LOCAL` shared GPU memory on CUDA/Vulkan, or Vulkan
+    /// discrete non-device-local GTT/shared heap).
+    DiscreteHostAperture,
 }
 
 /// A path's grant, and where its live status is read without an opened
@@ -772,6 +796,11 @@ pub enum GrantSource {
     /// (`IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`),
     /// matched by the adapter's LUID.
     DxgiLocalBudget { luid: [u8; 8] },
+    /// Windows WDDM non-local (shared GPU / system) video memory budget less
+    /// current process usage
+    /// (`IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)`),
+    /// matched by the adapter's LUID.
+    DxgiNonLocalBudget { luid: [u8; 8] },
 }
 
 impl DeviceTopology {
@@ -887,6 +916,38 @@ impl DeviceTopology {
     pub fn shared_ranges_lie_in_device_memory(&self, executor: &Executor) -> bool {
         let store = |contract| self.first_store(executor, contract);
         store(Contract::Shared).is_some() && store(Contract::Shared) == store(Contract::DeviceOnly)
+    }
+
+    /// Whether `Contract::Upload` reaches every non-window device-local heap
+    /// that `Contract::DeviceOnly` places on `executor`.
+    ///
+    /// False on discrete GPUs without ReBAR and on integrated GPUs (such as
+    /// non-ReBAR Windows AMD APUs) whose large `device_local` carve-out heap is
+    /// unmapped (`Reach::Device` only), restricting `Contract::Upload` to the
+    /// smaller shared heap.
+    pub fn upload_covers_device_memory(&self, executor: &Executor) -> bool {
+        if !self.shared_ranges_lie_in_device_memory(executor) {
+            return false;
+        }
+        let upload = executor.placement(Contract::Upload);
+        executor.placement(Contract::DeviceOnly).iter().all(|&id| {
+            let Some(kind) = self.kind(id) else {
+                return false;
+            };
+            match kind.memory() {
+                KindMemory::Heap {
+                    index,
+                    device_local: true,
+                    bytes,
+                } if bytes > crate::placement::WINDOW_BYTES => upload.iter().any(|&uid| {
+                    matches!(
+                        self.kind(uid).map(Kind::memory),
+                        Some(KindMemory::Heap { index: u_index, .. }) if u_index == index
+                    )
+                }),
+                _ => true,
+            }
+        })
     }
     /// Whether `executor` has a host-to-device transfer path (`HostRam -> DeviceMemory`)
     /// that shares the physical `HostRam` store with a host CPU executor's `AccessPath`
@@ -1242,6 +1303,7 @@ impl ExecutorBuilder<'_> {
             native,
             name: report.name.clone(),
             reach: report.reach,
+            memory: report.memory,
             paths: paths.iter().map(|path| self.paths[path.0]).collect(),
         });
         self.kinds.push(id);

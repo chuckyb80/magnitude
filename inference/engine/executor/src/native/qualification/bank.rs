@@ -68,6 +68,7 @@ pub(super) fn qualify_bank(
     feed_forward: &AttestedFeedForward,
     rows: SublayerRows,
     requirement: Option<&seismic::NumericalRequirement>,
+    qualify_round: bool,
     cache: Option<&crate::kernel_cache::KernelCache>,
 ) -> Result<Option<crate::assessment::Priced<()>>, CatalogFailure> {
     let label = format!("{banked:?} {binding:?}");
@@ -245,41 +246,58 @@ pub(super) fn qualify_bank(
     let window = semantic_i32(charges, &[1], &[0], entry, label)?;
     let window_rounds = word(binding.window_rounds, entry, label)?;
     let mut round_list = words(&[constants::LANDING_ENTRY(binding.round_records)], &landing_list(1, 0), entry)?;
-    let gate_conveyor = gate_or_empty(&records, |fixture| &fixture.conveyor, label)?;
-    let mut scratch = records.as_ref().map(|_, fixture| fixture.scratch.clone());
-    let mut gate = scratch.gate.take().map_or_else(|| none(&scratch.up), Ok)?;
-    round
-        .call_answered(charges, routed_round::Args {
-            step: &step,
-            scratch: &mut scratch_table,
-            window: &window,
-            rounds: window_rounds,
-            round: 0,
-            landing: &mut round_list,
-            tiered: &words(&[constants::LIST_ENTRY(binding.window_slots)], &[], entry)?,
-            conveyor_gate: &gate_conveyor,
-            conveyor_up: &records.up.conveyor,
-            conveyor_down: &records.down.conveyor,
-            gate: &mut gate,
-            up: &mut scratch.up,
-            down: &mut scratch.down,
-            seeds: &seeds,
-            map: &words(&[binding.experts, MAP_WORDS], &[], entry)?,
-            // Round 0 always launches.
-            grid: &semantic_i32(charges, &[3], &[magnitude_kernels::constants::LAND_GROUPS as i32, 1, 1], entry, label)?,
-        })
-        .map_err(|error| qualification_dynamic(entry, label, error))?;
-    require_words(&scratch_table, &[(first + SLOT_REQUEST, SEQUENCE)], entry, label)?;
-    require_words(&round_list, &[(constants::LANDING_ENTRY(0) + LANDING_DONE, SEQUENCE)], entry, label)?;
-    for fixture in records.as_ref() {
-        require_bytes(
-            &fixture.scratch,
-            &fixture.converted,
-            &fixture.marker,
-            &format!("{:?} scratch", fixture.kind),
-            entry,
-            label,
-        )?;
+    if qualify_round {
+        let gate_conveyor = gate_or_empty(&records, |fixture| &fixture.conveyor, label)?;
+        let mut scratch = records.as_ref().map(|_, fixture| fixture.scratch.clone());
+        let mut gate = scratch.gate.take().map_or_else(|| none(&scratch.up), Ok)?;
+        round
+            .call_answered(charges, routed_round::Args {
+                step: &step,
+                scratch: &mut scratch_table,
+                window: &window,
+                rounds: window_rounds,
+                round: 0,
+                landing: &mut round_list,
+                tiered: &words(&[constants::LIST_ENTRY(binding.window_slots)], &[], entry)?,
+                conveyor_gate: &gate_conveyor,
+                conveyor_up: &records.up.conveyor,
+                conveyor_down: &records.down.conveyor,
+                gate: &mut gate,
+                up: &mut scratch.up,
+                down: &mut scratch.down,
+                seeds: &seeds,
+                map: &words(&[binding.experts, MAP_WORDS], &[], entry)?,
+                // Round 0 always launches.
+                grid: &semantic_i32(charges, &[3], &[magnitude_kernels::constants::LAND_GROUPS as i32, 1, 1], entry, label)?,
+            })
+            .map_err(|error| qualification_dynamic(entry, label, error))?;
+        require_words(&scratch_table, &[(first + SLOT_REQUEST, SEQUENCE)], entry, label)?;
+        require_words(&round_list, &[(constants::LANDING_ENTRY(0) + LANDING_DONE, SEQUENCE)], entry, label)?;
+        for fixture in records.as_ref() {
+            require_bytes(
+                &fixture.scratch,
+                &fixture.converted,
+                &fixture.marker,
+                &format!("{:?} scratch", fixture.kind),
+                entry,
+                label,
+            )?;
+        }
+    } else {
+        // Plans that never launch `routed_round` at runtime (e.g. discrete
+        // Vulkan `tier_copy_dma`, where `OnceStage::Fill` is replaced by host
+        // repack + async DMA and `PrefillConverter` is CUDA-only) write the
+        // fixture state the round would have left so downstream steps
+        // (`routed_scratch_grids`, seed/commit, shared routed entries) still
+        // qualify without dispatching a dead kernel (Issue #355).
+        for fixture in records.as_mut() {
+            fixture
+                .scratch
+                .write_from_host(&fixture.converted)
+                .map_err(|error| qualification_dynamic(entry, label, error))?;
+        }
+        set_words(&scratch_table, &[(first + SLOT_REQUEST, SEQUENCE)], entry, label)?;
+        set_words(&round_list, &[(constants::LANDING_ENTRY(0) + LANDING_DONE, SEQUENCE)], entry, label)?;
     }
     let entry = "routed_scratch_grids";
     let rounds = binding.window_rounds;
@@ -751,6 +769,13 @@ fn qualify_up(
     Ok(())
 }
 
+/// A streamed general routed layer's decode route entry: general selection, or
+/// plain-input (`LowRankGated` `HyperConnections`) `routed_route_streamed` at `S = 0`.
+pub(super) enum GeneralBankRoute<'a> {
+    Select(&'a NativeKernel<routed_select_streamed::Entry>),
+    PlainRoute(&'a RangedKernels<routed_route_streamed::Entry>),
+}
+
 /// A streamed layer's routed form: its binding, its resident entries and its
 /// bank's decode route.
 pub(super) enum Served<'a> {
@@ -762,7 +787,7 @@ pub(super) enum Served<'a> {
     General {
         binding: crate::GeneralRoutedBinding,
         kernels: &'a GeneralRoutedKernels,
-        select: &'a NativeKernel<routed_select_streamed::Entry>,
+        route: GeneralBankRoute<'a>,
     },
 }
 
@@ -781,9 +806,22 @@ impl<'a> Served<'a> {
             ) => Ok(Self::Fused { binding, kernels, route }),
             (
                 BankedFeedForward::GeneralRouted(binding),
+                BankRouteKernels::Fused { route, .. },
+                AttestedFeedForward::GeneralRouted(kernels),
+            ) if binding.plain_input => Ok(Self::General {
+                binding,
+                kernels,
+                route: GeneralBankRoute::PlainRoute(route),
+            }),
+            (
+                BankedFeedForward::GeneralRouted(binding),
                 BankRouteKernels::General { select, .. },
                 AttestedFeedForward::GeneralRouted(kernels),
-            ) => Ok(Self::General { binding, kernels, select }),
+            ) if !binding.plain_input => Ok(Self::General {
+                binding,
+                kernels,
+                route: GeneralBankRoute::Select(select),
+            }),
             // A parallel block's routed branch is general.
             (
                 BankedFeedForward::Parallel(parallel),
@@ -792,7 +830,7 @@ impl<'a> Served<'a> {
             ) => Ok(Self::General {
                 binding: parallel.routed,
                 kernels: &kernels.routed,
-                select,
+                route: GeneralBankRoute::Select(select),
             }),
             _ => Err(qualification_dynamic(
                 "routed_bank",
@@ -813,8 +851,9 @@ impl<'a> Served<'a> {
         label: &str,
     ) -> Result<(), CatalogFailure> {
         let entry = match self {
-            Self::Fused { .. } => "routed_route_streamed",
-            Self::General { .. } => "routed_select_streamed",
+            Self::Fused { .. }
+            | Self::General { route: GeneralBankRoute::PlainRoute(_), .. } => "routed_route_streamed",
+            Self::General { route: GeneralBankRoute::Select(_), .. } => "routed_select_streamed",
         };
         let words = |extents: &[u64], set: &[(u64, i32)], entry| shared_words(charges, extents, set, entry, label);
         let zeros = |element, extents: &[u64], entry| semantic_zeros(charges, element, extents, entry, label);
@@ -885,9 +924,46 @@ impl<'a> Served<'a> {
                         })
                         .map_err(|error| qualification_dynamic(entry, label, error))?;
                 }
-                Self::General { binding: b, select: kernel, .. } => {
+                Self::General { binding: b, route: GeneralBankRoute::PlainRoute(route), .. } => {
+                    let kernel = route.first();
+                    let (h, e) = (b.shape.hidden, b.shape.experts);
+                    let norm = rows.norm(charges, Element::f32(), h, entry, label)?;
+                    let mut empty_site = zeros(Element::i32(), &[0, 0], entry)?;
+                    let mut empty_site_rows = zeros(Element::f32(), &[0, constants::VERIFY_ROWS, h], entry)?;
+                    kernel
+                        .call(charges, routed_route_streamed::Args {
+                            residual: &rows.input(charges, 1, h, entry, label)?,
+                            norm: &norm,
+                            router: &zeros(b.router, &[e, h], entry)?,
+                            shared_router: &zeros(Element::f32(), &[h], entry)?,
+                            shared_gate: &zeros(b.activation, &[0, h], entry)?,
+                            shared_up: &zeros(b.activation, &[0, h], entry)?,
+                            routes: &mut routes,
+                            scores: &mut zeros(Element::f32(), &[1, selected], entry)?,
+                            eps: 1.0e-5,
+                            normalize: i32::from(b.shape.normalization != 0),
+                            expert_scale: &unit_scale(charges, kernel, "ES", entry, label)?,
+                            map: &map,
+                            tier: &tier,
+                            policy: &policy,
+                            sited,
+                            step,
+                            file: &mut file,
+                            sources: &mut sources,
+                            routing: &mut routing,
+                            keys: &mut keys,
+                            front: &mut front,
+                            land_grid: &mut land_grid,
+                            land_groups,
+                            site: &mut empty_site,
+                            site_rows: &mut empty_site_rows,
+                        })
+                        .map_err(|error| qualification_dynamic(entry, label, error))?;
+                }
+                Self::General { binding: b, route: GeneralBankRoute::Select(kernel), .. } => {
                     let shape = b.shape;
                     let (h, e) = (shape.hidden, shape.experts);
+                    let mb = u64::from(shape.media_bias);
                     let router_norm = zeros(b.router_norm, &[h], entry)?;
                     kernel
                         .call(charges, routed_select_streamed::Args {
@@ -896,6 +972,8 @@ impl<'a> Served<'a> {
                             router_norm: &router_norm,
                             router: &zeros(b.router, &[e, h], entry)?,
                             bias: &zeros(Element::f32(), &[e], entry)?,
+                            media_bias: &zeros(Element::f32(), &[mb * e], entry)?,
+                            media_mask: &zeros(Element::i32(), &[mb], entry)?,
                             expert_scale: &unit_scale(charges, kernel, "ES", entry, label)?,
                             routes: &mut routes,
                             weights: &mut zeros(Element::f32(), &[1, selected], entry)?,
@@ -1483,6 +1561,7 @@ mod tests {
             &AttestedFeedForward::Routed(resident),
             SublayerRows::SINGLE,
             Some(&ResolvedNumericalProfile::standard().requirement_of(None)),
+            true,
             None,
         )
         .unwrap();
@@ -1532,6 +1611,7 @@ mod tests {
             ("E", EXPERTS),
             ("K", SELECTED),
             ("ES", 0),
+            ("MB", 0),
             ("F", FEATURES),
             ("T", TILE_ROWS),
             ("US", 0),
@@ -2021,6 +2101,7 @@ mod tests {
                 normalization_epsilon: 0,
                 scale: 1.0_f32.to_bits(),
                 bias: false,
+                media_bias: false,
                 expert_scale: false,
                 router_norm: false,
                 shared_output_norm_epsilon: None,
@@ -2028,6 +2109,7 @@ mod tests {
                 input_basis: false,
             },
             norm: bf16,
+            plain_input: false,
             router_norm: bf16,
             router: bf16,
             expert_gate: None,
@@ -2046,6 +2128,7 @@ mod tests {
             ("E", EXPERTS),
             ("K", SELECTED),
             ("ES", 0),
+            ("MB", 0),
             ("F", FEATURES),
             ("T", TILE_ROWS),
             ("US", 0),
@@ -2053,7 +2136,7 @@ mod tests {
             ("RHT", 0),
         ];
         let resident = GeneralRoutedKernels {
-            select: prepare(&device, routed_select::native_entry_with(routed_select::Elements { NW: bf16, RNW: bf16, RW: bf16, A: bf16 }), &statics),
+            select: GeneralRoutedSelectKernel::Select(prepare(&device, routed_select::native_entry_with(routed_select::Elements { NW: bf16, RNW: bf16, RW: bf16, A: bf16 }), &statics)),
             experts: ExpertKernels::Plain {
                 decode: every_row(
                     prepare(&device, routed_up::native_entry_with(routed_up::Elements { EUW: q8, A: bf16 }), &statics),
@@ -2109,6 +2192,7 @@ mod tests {
             &AttestedFeedForward::GeneralRouted(resident),
             SublayerRows::SINGLE,
             Some(requirement.unwrap_or(&ResolvedNumericalProfile::standard().requirement_of(None))),
+            true,
             None,
         )
         .unwrap();

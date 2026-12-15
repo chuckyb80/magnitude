@@ -25,7 +25,7 @@ use crate::planning::{BankPart, RecordTensors};
 use crate::programs::graph::facts::Numbers;
 use crate::native::{
     DenseExpansionKernel, ExpertKernels, ExpertOutputNormKernels, GeneralRoutedKernels,
-    GeneralRoutedTailKernel,
+    GeneralRoutedSelectKernel, GeneralRoutedTailKernel,
 };
 use crate::programs::graph::{GraphError, draft::GraphDraft};
 use crate::programs::native_constants::GraphConstant;
@@ -38,7 +38,8 @@ use magnitude_kernels::{
     block_fwht_256, dense_expand, dense_output, dense_up, gated_post_norm_residual,
     post_norm_residual, project_rows, routed_down, routed_down_norm_combine, routed_down_project,
     routed_down_sited, routed_expert_norm, routed_experts, routed_experts_up, routed_gate_up,
-    routed_group, routed_scatter, routed_select, routed_select_streamed, routed_up,
+    routed_group, routed_route, routed_route_streamed, routed_scatter, routed_select,
+    routed_select_streamed, routed_up,
 };
 use seismic::{Dim, Element, NativeGraph, NativePort, WorkflowTensor};
 
@@ -144,6 +145,69 @@ impl<'a, G: GraphDraft + 'a> Clone for ExpertOutputNormEntries<'a, G> {
     }
 }
 
+/// Routing/selection entry of a general routed feed-forward: `routed_select`
+/// when normalized, or `routed_route` (`PT = 1, NM = 0`) when reading directly
+/// from a normless HyperConnection mix site (`InputForm::PLAIN`).
+pub(crate) enum GeneralRoutedSelectEntry<'a, G: GraphDraft + 'a> {
+    Select(G::Binding<'a, routed_select::Entry>),
+    PlainRoute(G::Binding<'a, routed_route::Entry>),
+}
+
+impl<'a, G: GraphDraft + 'a> Copy for GeneralRoutedSelectEntry<'a, G> {}
+impl<'a, G: GraphDraft + 'a> Clone for GeneralRoutedSelectEntry<'a, G> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, G: GraphDraft + 'a> GeneralRoutedSelectEntry<'a, G> {
+    fn is_plain(&self) -> bool {
+        matches!(self, Self::PlainRoute(_))
+    }
+
+    fn local_routes(
+        self,
+        graph: &mut G,
+        dimensions: &[(&'static str, Dim)],
+    ) -> Result<NativePort, GraphError> {
+        match self {
+            Self::Select(entry) => graph.local_for(entry, "routes", dimensions),
+            Self::PlainRoute(entry) => graph.local_for(entry, "routes", dimensions),
+        }
+    }
+
+    fn local_weights(
+        self,
+        graph: &mut G,
+        dimensions: &[(&'static str, Dim)],
+    ) -> Result<NativePort, GraphError> {
+        match self {
+            Self::Select(entry) => graph.local_for(entry, "weights", dimensions),
+            Self::PlainRoute(entry) => graph.local_for(entry, "scores", dimensions),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_probe(
+        self,
+        graph: &mut G,
+        dimensions: &[(&'static str, Dim)],
+        routes: &NativePort,
+        weights: &NativePort,
+        probe: Option<super::RoutedProbeHook>,
+        probe_out: Option<&mut Option<super::RoutedProbePorts>>,
+    ) -> Result<(WorkflowTensor, WorkflowTensor), GraphError> {
+        match self {
+            Self::Select(entry) => super::apply_routed_probe(
+                graph, entry, dimensions, routes, weights, "weights", probe, probe_out,
+            ),
+            Self::PlainRoute(entry) => super::apply_routed_probe(
+                graph, entry, dimensions, routes, weights, "scores", probe, probe_out,
+            ),
+        }
+    }
+}
+
 /// Post-norm or gated post-norm tail entry applied to a general routed branch's F32 output.
 pub(crate) enum GeneralRoutedTailEntry<'a, G: GraphDraft + 'a> {
     PostNorm(G::Binding<'a, post_norm_residual::Entry>),
@@ -159,7 +223,7 @@ impl<'a, G: GraphDraft + 'a> Clone for GeneralRoutedTailEntry<'a, G> {
 
 /// A general routed layer's entries; each projection's by row range.
 pub(crate) struct GeneralRoutedGraphEntries<'a, G: GraphDraft + 'a> {
-    pub select: G::Binding<'a, routed_select::Entry>,
+    pub select: GeneralRoutedSelectEntry<'a, G>,
     pub experts: ExpertEntries<'a, G>,
     pub down: G::Ranged<'a, routed_down::Entry>,
     pub group: G::Binding<'a, routed_group::Entry>,
@@ -196,7 +260,14 @@ impl<'a, G: GraphDraft + 'a> Clone for ExpansionEntry<'a, G> {
 impl<'a> From<&'a GeneralRoutedKernels> for GeneralRoutedGraphEntries<'a, NativeGraph> {
     fn from(kernels: &'a GeneralRoutedKernels) -> Self {
         Self {
-            select: &kernels.select,
+            select: match &kernels.select {
+                GeneralRoutedSelectKernel::Select(kernel) => {
+                    GeneralRoutedSelectEntry::Select(kernel)
+                }
+                GeneralRoutedSelectKernel::PlainRoute(kernel) => {
+                    GeneralRoutedSelectEntry::PlainRoute(kernel)
+                }
+            },
             experts: match &kernels.experts {
                 ExpertKernels::Gated { decode, grouped } => {
                     ExpertEntries::Gated { decode, grouped }
@@ -242,10 +313,16 @@ enum CheckedGeneralRoutedTail {
     GatedPostNorm([(&'static str, Element); 2]),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CheckedGeneralRoutedSelect {
+    Select([(&'static str, Element); 4]),
+    PlainRoute([(&'static str, Element); 4]),
+}
+
 /// Entry element assignments from the program binding.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CheckedGeneralRoutedEntries {
-    select: [(&'static str, Element); 4],
+    select: CheckedGeneralRoutedSelect,
     gate_up: [(&'static str, Element); 3],
     up: [(&'static str, Element); 2],
     experts: [(&'static str, Element); 4],
@@ -290,12 +367,21 @@ impl CheckedGeneralRoutedEntries {
             .unwrap_or((a, a, a));
         let (latent_down, latent_up) = binding.latent.unwrap_or((a, a));
         Self {
-            select: [
-                ("NW", binding.norm),
-                ("RNW", binding.router_norm),
-                ("RW", binding.router),
-                ("A", a),
-            ],
+            select: if binding.plain_input {
+                CheckedGeneralRoutedSelect::PlainRoute([
+                    ("NW", Element::f32()),
+                    ("RW", binding.router),
+                    ("SRW", Element::f32()),
+                    ("A", a),
+                ])
+            } else {
+                CheckedGeneralRoutedSelect::Select([
+                    ("NW", binding.norm),
+                    ("RNW", binding.router_norm),
+                    ("RW", binding.router),
+                    ("A", a),
+                ])
+            },
             gate_up: [("EGW", gate), ("EUW", binding.expert_up), ("A", a)],
             up: [("EUW", binding.expert_up), ("A", a)],
             experts: [
@@ -355,7 +441,14 @@ impl CheckedGeneralRoutedEntries {
     ) -> GeneralRoutedGraphEntries<'_, G> {
         let shape = self.binding.shape;
         GeneralRoutedGraphEntries {
-            select: G::bind(&self.select),
+            select: match &self.select {
+                CheckedGeneralRoutedSelect::Select(els) => {
+                    GeneralRoutedSelectEntry::Select(G::bind(els))
+                }
+                CheckedGeneralRoutedSelect::PlainRoute(els) => {
+                    GeneralRoutedSelectEntry::PlainRoute(G::bind(els))
+                }
+            },
             experts: if shape.experts_expansion.gated {
                 ExpertEntries::Gated {
                     decode: G::bind_ranged(&self.gate_up),
@@ -415,11 +508,14 @@ struct Selection {
     norm: WorkflowTensor,
     router_norm: WorkflowTensor,
     router: WorkflowTensor,
-    bias: WorkflowTensor,
+    bias: Option<WorkflowTensor>,
+    media: Option<(WorkflowTensor, WorkflowTensor)>,
+    media_bias_extent: Dim,
     expert_scale: WeightScale,
 }
 
 impl Selection {
+    #[allow(clippy::too_many_arguments)]
     fn of<G: GraphDraft>(
         graph: &mut G,
         planned: &(impl PlannedWeights + ?Sized),
@@ -428,22 +524,58 @@ impl Selection {
         constants: &mut Vec<GraphConstant>,
         form: &GeneralRoutedForm,
         shape: &GeneralRoutedNumbers,
+        plain_input: bool,
+        media_mask: Option<&WorkflowTensor>,
     ) -> Result<Self, GraphError> {
         let mut weight = |graph: &mut G, kind| weight(graph, planned, scope, kind, weights);
-        let norm = weight(graph, WeightKind::InputNorm)?;
-        let router_norm = match form.router_norm {
-            true => weight(graph, WeightKind::RouterInputNorm)?,
-            false => norm.clone(),
+        let (norm, router_norm) = if plain_input {
+            let empty_norm = GraphConstant::f32_filled(graph, &[Dim::from(0u64)], 0.0)?;
+            let norm_t = empty_norm.port().tensor().clone();
+            constants.push(empty_norm);
+            let zero_shared_router =
+                GraphConstant::f32_filled(graph, std::slice::from_ref(&shape.hidden), 0.0)?;
+            let shared_t = zero_shared_router.port().tensor().clone();
+            constants.push(zero_shared_router);
+            (norm_t, shared_t)
+        } else {
+            let norm = weight(graph, WeightKind::InputNorm)?;
+            let router_norm = match form.router_norm {
+                true => weight(graph, WeightKind::RouterInputNorm)?,
+                false => norm.clone(),
+            };
+            (norm, router_norm)
         };
         let router = weight(graph, WeightKind::Router)?;
-        let bias = match form.bias {
-            true => weight(graph, WeightKind::RouterSelectionBias)?,
-            false => {
-                let constant = GraphConstant::f32_filled(graph, std::slice::from_ref(&shape.experts), 0.0)?;
-                let tensor = constant.port().tensor().clone();
-                constants.push(constant);
-                tensor
-            }
+        let bias = if plain_input {
+            None
+        } else {
+            Some(match form.bias {
+                true => weight(graph, WeightKind::RouterSelectionBias)?,
+                false => {
+                    let constant =
+                        GraphConstant::f32_filled(graph, std::slice::from_ref(&shape.experts), 0.0)?;
+                    let tensor = constant.port().tensor().clone();
+                    constants.push(constant);
+                    tensor
+                }
+            })
+        };
+        let (media, media_bias_extent) = if plain_input {
+            (None, Dim::from(0u64))
+        } else if form.media_bias {
+            let media_bias = weight(graph, WeightKind::RouterMediaSelectionBias)?;
+            let media_mask = media_mask
+                .cloned()
+                .ok_or("general routed media_bias requires a media_mask port")?;
+            (Some((media_bias, media_mask)), Dim::from(1u64))
+        } else {
+            (
+                Some((
+                    GraphConstant::empty_of(graph, Element::f32(), &[0], constants)?,
+                    GraphConstant::empty_of(graph, Element::i32(), &[0], constants)?,
+                )),
+                Dim::from(0u64),
+            )
         };
         let stored = form
             .expert_scale
@@ -456,6 +588,8 @@ impl Selection {
             router_norm,
             router,
             bias,
+            media,
+            media_bias_extent,
             expert_scale: WeightScale {
                 extent: shape.expert_scale_extent(form, down.extent),
                 tensor: stored.unwrap_or(down.tensor),
@@ -465,7 +599,31 @@ impl Selection {
 
     /// The selection's dimensions over `rows` rows.
     fn dimensions(&self, shape: &GeneralRoutedNumbers, rows: &Dim) -> Vec<(&'static str, Dim)> {
-        [shape.select_dimensions(rows).as_slice(), &[("ES", self.expert_scale.extent.clone())]].concat()
+        [
+            shape.select_dimensions(rows).as_slice(),
+            &[
+                ("ES", self.expert_scale.extent.clone()),
+                ("MB", self.media_bias_extent.clone()),
+            ],
+        ]
+        .concat()
+    }
+
+    /// The selection's dimensions over `rows` rows for `routed_route` (`PT = 1, NM = 0`).
+    fn plain_route_dimensions(
+        &self,
+        shape: &GeneralRoutedNumbers,
+        rows: &Dim,
+    ) -> Vec<(&'static str, Dim)> {
+        [
+            shape.select_dimensions(rows).as_slice(),
+            &[
+                ("PT", Dim::from(1u64)),
+                ("NM", Dim::from(0u64)),
+                ("ES", self.expert_scale.extent.clone()),
+            ],
+        ]
+        .concat()
     }
 
     /// The selection of `residual`'s rows into `routes` and their `weights`:
@@ -474,7 +632,7 @@ impl Selection {
     fn select<'a, G: GraphDraft + 'a>(
         &self,
         graph: &mut G,
-        entry: G::Binding<'a, routed_select::Entry>,
+        entry: GeneralRoutedSelectEntry<'a, G>,
         residual: &WorkflowTensor,
         [routes, weights]: [&mut NativePort; 2],
         form: &GeneralRoutedForm,
@@ -482,27 +640,61 @@ impl Selection {
         rows: &Dim,
         epsilon: Argument<f32>,
     ) -> Result<WorkflowTensor, GraphError> {
-        Ok(graph
-            .enqueue(
-                entry,
-                &self.dimensions(shape, rows),
-                routed_select::WorkflowArgs {
-                    residual: residual.into(),
-                    norm: (&self.norm).into(),
-                    router_norm: (&self.router_norm).into(),
-                    router: (&self.router).into(),
-                    bias: (&self.bias).into(),
-                    expert_scale: (&self.expert_scale.tensor).into(),
-                    routes: routes.tensor_mut().into(),
-                    weights: weights.tensor_mut().into(),
-                    epsilon,
-                    score: scalar(&shape.score, "a route's score code")?,
-                    normalization: scalar(&shape.normalization, "a route's normalization code")?,
-                    normalization_epsilon: form.normalization_epsilon.f32(),
-                    scale: form.scale.f32(),
-                },
-            )?
-            .value)
+        match entry {
+            GeneralRoutedSelectEntry::Select(entry) => {
+                let bias = self
+                    .bias
+                    .as_ref()
+                    .ok_or("routed_select requires selection bias")?;
+                let (media_bias, media_mask) = self
+                    .media
+                    .as_ref()
+                    .ok_or("routed_select requires media bias/mask ports")?;
+                Ok(graph
+                    .enqueue(
+                        entry,
+                        &self.dimensions(shape, rows),
+                        routed_select::WorkflowArgs {
+                            residual: residual.into(),
+                            norm: (&self.norm).into(),
+                            router_norm: (&self.router_norm).into(),
+                            router: (&self.router).into(),
+                            bias: bias.into(),
+                            media_bias: media_bias.into(),
+                            media_mask: media_mask.into(),
+                            expert_scale: (&self.expert_scale.tensor).into(),
+                            routes: routes.tensor_mut().into(),
+                            weights: weights.tensor_mut().into(),
+                            epsilon,
+                            score: scalar(&shape.score, "a route's score code")?,
+                            normalization: scalar(&shape.normalization, "a route's normalization code")?,
+                            normalization_epsilon: form.normalization_epsilon.f32(),
+                            scale: form.scale.f32(),
+                        },
+                    )?
+                    .value)
+            }
+            GeneralRoutedSelectEntry::PlainRoute(entry) => {
+                let normalize = Argument::from(i32::from(shape.normalization.pin() != 0));
+                Ok(graph
+                    .enqueue(
+                        entry,
+                        &self.plain_route_dimensions(shape, rows),
+                        routed_route::WorkflowArgs {
+                            residual: residual.into(),
+                            norm: (&self.norm).into(),
+                            router: (&self.router).into(),
+                            shared_router: (&self.router_norm).into(),
+                            routes: routes.tensor_mut().into(),
+                            scores: weights.tensor_mut().into(),
+                            eps: epsilon,
+                            normalize,
+                            expert_scale: (&self.expert_scale.tensor).into(),
+                        },
+                    )?
+                    .r0)
+            }
+        }
     }
 }
 
@@ -1103,11 +1295,14 @@ fn expand<'a, G: GraphDraft + 'a>(
     };
     match (expert_norm, &stacks.output_norm, form.expert_output_norm) {
         (Some(entry), Some(norm), Some(epsilon)) => {
+            let map_dims = reads.map_dimensions();
             let norm_dims = [
                 ("B", blocks.clone()),
                 ("T", Dim::from(TILE_ROWS)),
                 ("H", shape.expert_hidden.clone()),
-                ("E", reads.stacks_rows.clone()),
+                ("E", shape.experts.clone()),
+                map_dims[0].clone(),
+                map_dims[1].clone(),
             ];
             if let Some((into, stored)) = output_into {
                 graph.enqueue(
@@ -1118,6 +1313,8 @@ fn expand<'a, G: GraphDraft + 'a>(
                         experts: block_experts.into(),
                         used: used.into(),
                         norm: norm.into(),
+                        map: (&reads.map).into(),
+                        step: (&reads.step).into(),
                         epsilon: epsilon.f32(),
                         result: into.tensor_mut().into(),
                     },
@@ -1134,6 +1331,8 @@ fn expand<'a, G: GraphDraft + 'a>(
                         experts: block_experts.into(),
                         used: used.into(),
                         norm: norm.into(),
+                        map: (&reads.map).into(),
+                        step: (&reads.step).into(),
                         epsilon: epsilon.f32(),
                         result: normed.tensor_mut().into(),
                     },
@@ -1167,11 +1366,15 @@ fn apply_expert_norm_decode<'a, G: GraphDraft + 'a>(
     let all_used = GraphConstant::i32(graph, &[i32::MAX])?;
     let used_tensor = all_used.port().tensor().clone();
     constants.push(all_used);
+    let map = super::fused_graph::absent_map(graph, constants)?;
+    let step = GraphConstant::empty_of(graph, seismic::Element::i32(), &[0], constants)?;
     let norm_dims = [
         ("B", total),
         ("T", Dim::from(1u64)),
         ("H", shape.expert_hidden.clone()),
         ("E", shape.experts.clone()),
+        ("X", Dim::from(0u64)),
+        ("QS", Dim::from(0u64)),
     ];
     let mut normed = graph.local_for(entry, "result", &norm_dims)?;
     graph.enqueue(
@@ -1182,6 +1385,8 @@ fn apply_expert_norm_decode<'a, G: GraphDraft + 'a>(
             experts: (&experts_view).into(),
             used: (&used_tensor).into(),
             norm: norm.into(),
+            map: (&map).into(),
+            step: (&step).into(),
             epsilon,
             result: normed.tensor_mut().into(),
         },
@@ -1319,11 +1524,147 @@ fn combine<'a, G: GraphDraft + 'a>(
 /// `routed_select_streamed` -> (`Shared Expert` + `DecodeHits` ∥ `routed_stage_host[4x256]`)
 /// -> `BatchMemOp(WAIT_VALUE_32: land_gate >= g_L)` -> `DecodeBack` -> `routed_down_sited`.
 #[inline(never)]
+/// Enqueue `routed_route_streamed` (`S = 0`, `PT = 1`, `NM = 0`) for a
+/// plain-input (`LowRankGated` `HyperConnections`) streamed general routed
+/// decode layer, returning the normalized rows (`r0`) and (when `sources_in`
+/// is `None`) the allocated `sources` local port.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_plain_streamed_route<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
+    graph: &mut G,
+    layer: &StreamedLayer<'_, 'a, G, W>,
+    ports: &mut super::streamed::DecodePorts,
+    tier: &super::streamed::RouteTier,
+    routing: &mut NativePort,
+    keys: &mut NativePort,
+    front: &mut NativePort,
+    sources_in: Option<&mut NativePort>,
+    selection: &Selection,
+    plain_dims: &[(&'static str, Dim)],
+    residual: &WorkflowTensor,
+    routes: &mut NativePort,
+    route_weights: &mut NativePort,
+    rows: &Dim,
+    form: &GeneralRoutedForm,
+    shape: &GeneralRoutedNumbers,
+    epsilon: Argument<f32>,
+    sited_mode: i32,
+    constants: &mut Vec<GraphConstant>,
+) -> Result<(WorkflowTensor, Option<NativePort>), GraphError> {
+    if form.latent && ports.site.is_some() {
+        return Err(
+            "streamed plain-input routed layer with latent projection and CPU site is unsupported"
+                .into(),
+        );
+    }
+    let BankRoute::Fused { activation: route_act, route } = layer.route() else {
+        return Err("a plain-input general layer's bank holds another form's route".into());
+    };
+    let route = G::pick(route, rows);
+    let bank = layer.numbers();
+    let (sf, sr) = match &ports.site {
+        Some(_) => (bank.site_slots.clone(), bank.site_width.clone()),
+        None => (Dim::from(0), Dim::from(0)),
+    };
+    let mut empty_site = ports
+        .site
+        .is_none()
+        .then(|| GraphConstant::empty_port(graph, Element::i32(), &[Dim::from(0), Dim::from(0)], constants))
+        .transpose()?;
+    let mut empty_site_rows = ports
+        .site
+        .is_none()
+        .then(|| {
+            GraphConstant::empty_port(
+                graph,
+                Element::f32(),
+                &[
+                    Dim::from(0),
+                    Dim::from(magnitude_kernels::constants::VERIFY_ROWS),
+                    shape.hidden.clone(),
+                ],
+                constants,
+            )
+        })
+        .transpose()?;
+    let shared_gate =
+        GraphConstant::empty_of(graph, route_act, &[Dim::from(0), shape.hidden.clone()], constants)?;
+    let shared_up =
+        GraphConstant::empty_of(graph, route_act, &[Dim::from(0), shape.hidden.clone()], constants)?;
+    let route_dims = [
+        plain_dims,
+        &[
+            ("S", Dim::from(0u64)),
+            ("FW", bank.file_width.clone()),
+            ("FLIGHT", bank.flight.clone()),
+            ("RING", bank.ring_words.clone()),
+            ("P", bank.choices.clone()),
+            ("GM", bank.map_words.clone()),
+            ("TM", tier.experts.clone()),
+            ("SF", sf),
+            ("SR", sr),
+        ],
+    ]
+    .concat();
+    let mut owned_sources = match sources_in {
+        Some(_) => None,
+        None => Some(graph.local_for(route, "sources", &route_dims)?),
+    };
+    let sources_port = match sources_in {
+        Some(port) => port,
+        None => owned_sources.as_mut().expect("allocated local sources"),
+    };
+    let (site_ref, site_rows_ref) = match ports.site.as_mut() {
+        Some(site) => (site.table.tensor_mut().into(), site.rows.tensor_mut().into()),
+        None => (
+            empty_site.as_mut().expect("empty site").tensor_mut().into(),
+            empty_site_rows
+                .as_mut()
+                .expect("empty site rows")
+                .tensor_mut()
+                .into(),
+        ),
+    };
+    let Selection { norm, router_norm, router, expert_scale, .. } = selection;
+    let normalize = Argument::from(i32::from(shape.normalization.pin() != 0));
+    let routed = graph.enqueue(
+        route,
+        &route_dims,
+        routed_route_streamed::WorkflowArgs {
+            residual: residual.into(),
+            norm: norm.into(),
+            router: router.into(),
+            shared_router: router_norm.into(),
+            shared_gate: (&shared_gate).into(),
+            shared_up: (&shared_up).into(),
+            routes: routes.tensor_mut().into(),
+            scores: route_weights.tensor_mut().into(),
+            eps: epsilon,
+            normalize,
+            expert_scale: (&expert_scale.tensor).into(),
+            map: ports.map.tensor().into(),
+            tier: (&tier.map).into(),
+            policy: ports.policy.tensor().into(),
+            sited: sited_mode.into(),
+            step: ports.step.tensor().into(),
+            file: ports.file.tensor_mut().into(),
+            sources: sources_port.tensor_mut().into(),
+            routing: routing.tensor_mut().into(),
+            keys: keys.tensor_mut().into(),
+            front: front.tensor_mut().into(),
+            land_grid: ports.land_grid.tensor_mut().into(),
+            land_groups: layer.land_groups().into(),
+            site: site_ref,
+            site_rows: site_rows_ref,
+        },
+    )?;
+    Ok((routed.r0, owned_sources))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     graph: &mut G,
     layer: &mut StreamedLayer<'_, 'a, G, W>,
-    select: G::Binding<'a, routed_select::Entry>,
+    select: GeneralRoutedSelectEntry<'a, G>,
     experts: ExpertEntries<'a, G>,
     down: G::Ranged<'a, routed_down::Entry>,
     shared: Option<(ExpansionEntry<'a, G>, TailEntries<'a, G, dense_output::Entry>)>,
@@ -1344,47 +1685,45 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
     epsilon: Argument<f32>,
     probe: Option<super::RoutedProbeHook>,
     probe_out: Option<&mut Option<super::RoutedProbePorts>>,
+    media_mask: Option<&WorkflowTensor>,
 ) -> Result<(WorkflowTensor, Option<StepInputs>), GraphError> {
     if probe.is_some_and(|p| p.force_routes || p.force_scores) {
         return Err("streamed unified decode does not support forced router probe".into());
     }
     let mut stacks = ExpertStacks::of(graph, planned, scope, weights, constants, form, part)?;
-    let selection = Selection::of(graph, planned, scope, weights, constants, form, shape)?;
-    let dimensions = selection.dimensions(shape, rows);
-    let mut routes = graph.local_for(select, "routes", &dimensions)?;
-    let mut route_weights = graph.local_for(select, "weights", &dimensions)?;
-    let _ = super::apply_routed_probe(
+    let plain_input = select.is_plain();
+    let selection = Selection::of(
         graph,
-        select,
+        planned,
+        scope,
+        weights,
+        constants,
+        form,
+        shape,
+        plain_input,
+        media_mask,
+    )?;
+    let dimensions = if plain_input {
+        selection.plain_route_dimensions(shape, rows)
+    } else {
+        selection.dimensions(shape, rows)
+    };
+    let mut routes = select.local_routes(graph, &dimensions)?;
+    let mut route_weights = select.local_weights(graph, &dimensions)?;
+    let _ = select.apply_probe(
+        graph,
         &dimensions,
         &routes,
         &route_weights,
-        "weights",
         probe,
         probe_out,
     )?;
-    let Selection { norm, router_norm, router, bias, expert_scale } = &selection;
-    let BankRoute::General { select: route, .. } = layer.route() else {
-        return Err("a general layer's bank holds another form's route".into());
-    };
     let bank = layer.numbers();
     let mut ports = layer.decode_ports(graph, rows, constants)?;
     let mut routing = layer.part(graph, BankPart::Routing)?;
     let mut front = layer.part(graph, BankPart::Front)?;
     let tier = layer.route_tier(graph, &ports, constants)?;
     let mut keys = layer.route_keys(graph)?;
-    let select_dims = [
-        dimensions.as_slice(),
-        &[
-            ("FW", bank.file_width.clone()),
-            ("FLIGHT", bank.flight.clone()),
-            ("RING", bank.ring_words.clone()),
-            ("GM", bank.map_words.clone()),
-            ("TM", tier.experts.clone()),
-            ("P", bank.choices.clone()),
-        ],
-    ]
-    .concat();
     let source_dims = [
         Dim::from(magnitude_kernels::constants::SOURCE_ROWS),
         rows.clone(),
@@ -1398,40 +1737,99 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         Element::i32(),
         &[Dim::from(magnitude_kernels::constants::READY_RING_WORDS)],
     )?;
-    let score = scalar(&shape.score, "a route's score code")?;
-    let selected = graph.enqueue(
-        route,
-        &select_dims,
-        routed_select_streamed::WorkflowArgs {
-            residual: residual.into(),
-            norm: norm.into(),
-            router_norm: router_norm.into(),
-            router: router.into(),
-            bias: bias.into(),
-            expert_scale: (&expert_scale.tensor).into(),
-            routes: routes.tensor_mut().into(),
-            weights: route_weights.tensor_mut().into(),
+    let normalized = if plain_input {
+        let sited_mode = if ports.site.is_some() { 2 } else { 0 };
+        let (normalized, _) = enqueue_plain_streamed_route(
+            graph,
+            layer,
+            &mut ports,
+            &tier,
+            &mut routing,
+            &mut keys,
+            &mut front,
+            Some(&mut front_sources),
+            &selection,
+            &dimensions,
+            residual,
+            &mut routes,
+            &mut route_weights,
+            rows,
+            form,
+            shape,
             epsilon,
-            score,
-            normalization: scalar(&shape.normalization, "a route's normalization code")?,
-            normalization_epsilon: form.normalization_epsilon.f32(),
-            scale: form.scale.f32(),
-            map: ports.map.tensor().into(),
-            tier: (&tier.map).into(),
-            policy: ports.policy.tensor().into(),
-            sited: (ports.sited()).into(),
-            step: ports.step.tensor().into(),
-            file: ports.file.tensor_mut().into(),
-            sources: front_sources.tensor_mut().into(),
-            routing: routing.tensor_mut().into(),
-            keys: keys.tensor_mut().into(),
-            front: front.tensor_mut().into(),
-            land_grid: ports.land_grid.tensor_mut().into(),
-            land_groups: layer.land_groups().into(),
-        },
-    )?;
+            sited_mode,
+            constants,
+        )?;
+        normalized
+    } else {
+        let Selection {
+            norm,
+            router_norm,
+            router,
+            bias,
+            media,
+            expert_scale,
+            ..
+        } = &selection;
+        let bias = bias
+            .as_ref()
+            .ok_or("streamed general routed select requires selection bias")?;
+        let (media_bias, media_mask) = media
+            .as_ref()
+            .ok_or("streamed general routed select requires media bias/mask ports")?;
+        let BankRoute::General { select: route, .. } = layer.route() else {
+            return Err("a general layer's bank holds another form's route".into());
+        };
+        let select_dims = [
+            dimensions.as_slice(),
+            &[
+                ("FW", bank.file_width.clone()),
+                ("FLIGHT", bank.flight.clone()),
+                ("RING", bank.ring_words.clone()),
+                ("GM", bank.map_words.clone()),
+                ("TM", tier.experts.clone()),
+                ("P", bank.choices.clone()),
+            ],
+        ]
+        .concat();
+        let score = scalar(&shape.score, "a route's score code")?;
+        let selected = graph.enqueue(
+            route,
+            &select_dims,
+            routed_select_streamed::WorkflowArgs {
+                residual: residual.into(),
+                norm: norm.into(),
+                router_norm: router_norm.into(),
+                router: router.into(),
+                bias: bias.into(),
+                media_bias: media_bias.into(),
+                media_mask: media_mask.into(),
+                expert_scale: (&expert_scale.tensor).into(),
+                routes: routes.tensor_mut().into(),
+                weights: route_weights.tensor_mut().into(),
+                epsilon,
+                score,
+                normalization: scalar(&shape.normalization, "a route's normalization code")?,
+                normalization_epsilon: form.normalization_epsilon.f32(),
+                scale: form.scale.f32(),
+                map: ports.map.tensor().into(),
+                tier: (&tier.map).into(),
+                policy: ports.policy.tensor().into(),
+                sited: (ports.sited()).into(),
+                step: ports.step.tensor().into(),
+                file: ports.file.tensor_mut().into(),
+                sources: front_sources.tensor_mut().into(),
+                routing: routing.tensor_mut().into(),
+                keys: keys.tensor_mut().into(),
+                front: front.tensor_mut().into(),
+                land_grid: ports.land_grid.tensor_mut().into(),
+                land_groups: layer.land_groups().into(),
+            },
+        )?;
+        selected.value
+    };
     let input =
-        expert_input(graph, latent_down, planned, scope, weights, constants, selected.value, rows, form, shape)?;
+        expert_input(graph, latent_down, planned, scope, weights, constants, normalized, rows, form, shape)?;
     let front_view = front_sources
         .tensor()
         .slice_leading(0, magnitude_kernels::constants::SOURCE_ROWS);
@@ -1442,15 +1840,19 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         .tensor()
         .slice_leading(0, magnitude_kernels::constants::SOURCE_ROWS);
     // Publish CPU-sited choices before `routed_stage_host` wakes `DecodeReactor`.
-    layer.site_request(
-        graph,
-        &mut ports,
-        routes.tensor(),
-        route_weights.tensor(),
-        &front_view,
-        &input,
-        &super::streamed::DecodeShape { rows },
-    )?;
+    if plain_input {
+        layer.publish_site_unless_whole(graph, &ports.policy)?;
+    } else {
+        layer.site_request(
+            graph,
+            &mut ports,
+            routes.tensor(),
+            route_weights.tensor(),
+            &front_view,
+            &input,
+            &super::streamed::DecodeShape { rows },
+        )?;
+    }
     let front_reads = layer.reads_for_sources(graph, &ports, front_view, constants)?;
     let back_reads = layer.reads_for_sources(graph, &ports, back_view, constants)?;
     let file_reads = layer.reads_for_sources(graph, &ports, file_view, constants)?;
@@ -1469,6 +1871,8 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         epsilon,
         Some(selection.norm.clone()),
     )?;
+    let split_hits = layer.can_split_hits();
+    let direct_tier = split_hits && layer.direct_tier();
     // Enqueue 4-CTA x 256-thread `routed_stage_host` in parallel with `DecodeHits`.
     layer.enqueue_stage_host(
         graph,
@@ -1484,7 +1888,7 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
             up: &mut stacks.up,
             down: &mut stacks.down,
         },
-        false,
+        direct_tier,
         constants,
     )?;
     let experts_read = layer.numbers().records.clone();
@@ -1506,7 +1910,6 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
         )?,
         None => input.clone(),
     };
-    let split_hits = layer.can_split_hits();
     if split_hits {
         let mut hits_expert_dims = expert_dims.clone();
         hits_expert_dims[2] = ("E", layer.numbers().stage_base.clone());
@@ -1604,7 +2007,8 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 _ => Err("general routed experts and their kernel entries disagree".into()),
             }
         };
-        let hit_product = expand_part(graph, layer, &front_reads, &hits_expert_dims, true, 2)?;
+        let hits_late = if direct_tier { 3 } else { 2 };
+        let hit_product = expand_part(graph, layer, &front_reads, &hits_expert_dims, true, hits_late)?;
         let hit_product_rht = match rht_cfg {
             Some((rht_entry, seed, layer)) => Some(apply_rht_3d(
                 graph,
@@ -1651,69 +2055,90 @@ fn unified_decode_general<'a, G: GraphDraft + 'a, W: PlannedWeights + ?Sized>(
                 tier_down: (&front_reads.tier.down).into(),
                 routing: routing.tensor().into(),
                 step: ports.step.tensor().into(),
-                mode: 1.into(),
+                mode: if direct_tier { 0 } else { 1 }.into(),
                 published: published.tensor_mut().into(),
             },
         )?;
-        // Stage 1 gate: opens immediately after Phase A (HostTier) CE DMA,
-        // BEFORE Phase B NVMe reads complete so `DecodeBack_Host` overlaps
-        // 100% with Phase B NVMe + PCIe H2D.
-        let land_gate = graph.timeline(seismic::timeline::Wait);
-        // DecodeBack_Host: Phase A HostTier misses only (`late == 3`, `mode == 2`,
-        // early-return on `-1` for Hits & Phase B choices).
-        let host_miss_product = expand_part(graph, layer, &back_reads, &expert_dims, false, 3)?;
-        let host_miss_rht = match rht_cfg {
-            Some((rht_entry, seed, layer)) => Some(apply_rht_3d(
-                graph,
-                rht_entry,
-                &host_miss_product,
-                rows,
-                &shape.selected,
-                &shape.intermediate,
-                seed,
-                layer,
-                magnitude_kernels::constants::RHT_ROLE_DOWN as u32,
-            )?),
-            None => None,
-        };
-        let host_miss_arg: seismic::WorkflowTensorRef<'_> = match &host_miss_rht {
-            Some(view) => view.into(),
-            None => (&host_miss_product).into(),
-        };
-        graph.enqueue(
-            project_entry,
-            &down_dimensions,
-            routed_down_project::WorkflowArgs {
-                product: host_miss_arg,
-                routes: routes.tensor().into(),
-                sources: (&back_reads.sources).into(),
-                expert_down: stacks.down.tensor().into(),
-                tier_down: (&back_reads.tier.down).into(),
-                routing: routing.tensor().into(),
-                step: ports.step.tensor().into(),
-                mode: 2.into(),
-                published: published.tensor_mut().into(),
-            },
-        )?;
-        // Wave 1 completion signal: proves `DecodeBack_Host` finished reading
-        // all Wave 1 VRAM slots so `DecodeReactor` can safely reclaim and reuse
-        // them for Wave 2 (`DecodeBack_File`) whenever a layer's misses exceed
-        // available VRAM slots.
-        let host_done = graph.timeline(seismic::timeline::Signal);
-        // Stage 2 gate: opens after Phase B (NVMe) / Wave 2 CE DMA completes.
-        let file_gate = graph.timeline(seismic::timeline::Wait);
-        layer.record_unified_decode(
-            front_sources,
-            front_sources_host,
-            back_sources,
-            file_sources,
-            ready_slot,
-            land_gate,
-            Some(host_done),
-            Some(file_gate),
-            true,
-            false,
-        );
+        if direct_tier {
+            layer.publish_site_unless_whole(graph, &ports.policy)?;
+            // Single-wave gate under `direct_tier`: `DecodeHits` (`late == 3`,
+            // `mode == 0`) already computed both VRAM hits (`>= 0`) and direct
+            // zero-copy HostTier misses (`<= -2`), so `DecodeReactor` lands
+            // only NVMe file misses (`-1`) into `file_sources`.
+            let land_gate = graph.timeline(seismic::timeline::Wait);
+            layer.record_unified_decode(
+                front_sources,
+                front_sources_host,
+                back_sources,
+                file_sources,
+                ready_slot,
+                land_gate,
+                None,
+                None,
+                false,
+                true,
+            );
+        } else {
+            // Stage 1 gate: opens immediately after Phase A (HostTier) CE DMA,
+            // BEFORE Phase B NVMe reads complete so `DecodeBack_Host` overlaps
+            // 100% with Phase B NVMe + PCIe H2D.
+            let land_gate = graph.timeline(seismic::timeline::Wait);
+            // DecodeBack_Host: Phase A HostTier misses only (`late == 3`, `mode == 2`,
+            // early-return on `-1` for Hits & Phase B choices).
+            let host_miss_product = expand_part(graph, layer, &back_reads, &expert_dims, false, 3)?;
+            let host_miss_rht = match rht_cfg {
+                Some((rht_entry, seed, layer)) => Some(apply_rht_3d(
+                    graph,
+                    rht_entry,
+                    &host_miss_product,
+                    rows,
+                    &shape.selected,
+                    &shape.intermediate,
+                    seed,
+                    layer,
+                    magnitude_kernels::constants::RHT_ROLE_DOWN as u32,
+                )?),
+                None => None,
+            };
+            let host_miss_arg: seismic::WorkflowTensorRef<'_> = match &host_miss_rht {
+                Some(view) => view.into(),
+                None => (&host_miss_product).into(),
+            };
+            graph.enqueue(
+                project_entry,
+                &down_dimensions,
+                routed_down_project::WorkflowArgs {
+                    product: host_miss_arg,
+                    routes: routes.tensor().into(),
+                    sources: (&back_reads.sources).into(),
+                    expert_down: stacks.down.tensor().into(),
+                    tier_down: (&back_reads.tier.down).into(),
+                    routing: routing.tensor().into(),
+                    step: ports.step.tensor().into(),
+                    mode: 2.into(),
+                    published: published.tensor_mut().into(),
+                },
+            )?;
+            // Wave 1 completion signal: proves `DecodeBack_Host` finished reading
+            // all Wave 1 VRAM slots so `DecodeReactor` can safely reclaim and reuse
+            // them for Wave 2 (`DecodeBack_File`) whenever a layer's misses exceed
+            // available VRAM slots.
+            let host_done = graph.timeline(seismic::timeline::Signal);
+            // Stage 2 gate: opens after Phase B (NVMe) / Wave 2 CE DMA completes.
+            let file_gate = graph.timeline(seismic::timeline::Wait);
+            layer.record_unified_decode(
+                front_sources,
+                front_sources_host,
+                back_sources,
+                file_sources,
+                ready_slot,
+                land_gate,
+                Some(host_done),
+                Some(file_gate),
+                true,
+                false,
+            );
+        }
         // DecodeBack_File: Phase B NVMe misses only (`late == 3`, `mode == 2`,
         // early-return in <3 us when `!file_pending` and all entries are `-1`).
         let file_miss_product = expand_part(graph, layer, &file_reads, &expert_dims, false, 3)?;
@@ -2257,10 +2682,11 @@ pub(crate) fn general_routed<'a, G: GraphDraft + 'a>(
     rows: &Dim,
     epsilon: Argument<f32>,
     split: Option<Split<'_>>,
+    media_mask: Option<&WorkflowTensor>,
 ) -> Result<(WorkflowTensor, Option<StepInputs>), GraphError> {
     general_routed_with_ownership(
         graph, entries, bank, topology, numbers, planned, scope, weights, constants, residual, sum,
-        rows, epsilon, split, None,
+        rows, epsilon, split, None, media_mask,
     )
 }
 
@@ -2281,10 +2707,11 @@ pub(crate) fn general_routed_with_ownership<'a, G: GraphDraft + 'a>(
     epsilon: Argument<f32>,
     split: Option<Split<'_>>,
     owned: Option<super::OwnedExperts<'a, G>>,
+    media_mask: Option<&WorkflowTensor>,
 ) -> Result<(WorkflowTensor, Option<StepInputs>), GraphError> {
     general_routed_with_probe(
         graph, entries, bank, topology, numbers, planned, scope, weights, constants, residual, sum,
-        rows, epsilon, split, owned, None, None,
+        rows, epsilon, split, owned, None, None, media_mask,
     )
 }
 
@@ -2307,6 +2734,7 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
     owned: Option<super::OwnedExperts<'a, G>>,
     probe: Option<super::RoutedProbeHook>,
     probe_out: Option<&mut Option<super::RoutedProbePorts>>,
+    media_mask: Option<&WorkflowTensor>,
 ) -> Result<(WorkflowTensor, Option<StepInputs>), GraphError> {
     let (form, shape) = (&topology.form, &numbers.shape);
     let part = bank.stacks();
@@ -2330,14 +2758,28 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
         (None, _) if !scratch => {}
         (Some(Split::Front(crossing)), layer) if !decode => {
             let residual = residual.ok_or("a routed Front reads no residual")?;
-            let selection = Selection::of(graph, planned, scope, weights, constants, form, shape)?;
+            let selection = Selection::of(
+                graph,
+                planned,
+                scope,
+                weights,
+                constants,
+                form,
+                shape,
+                select.is_plain(),
+                media_mask,
+            )?;
             let Crossing { routes, weights: route_weights, normalized: into, .. } = crossing;
             let (masked_routes, normalized) = if let Some(own) = owned {
                 if own.rebase {
                     return Err("streamed general routed Front requires global-ID ownership (rebase = false)".into());
                 }
-                let dimensions = selection.dimensions(shape, rows);
-                let mut routes_local = graph.local_for(select, "routes", &dimensions)?;
+                let dimensions = if select.is_plain() {
+                    selection.plain_route_dimensions(shape, rows)
+                } else {
+                    selection.dimensions(shape, rows)
+                };
+                let mut routes_local = select.local_routes(graph, &dimensions)?;
                 let normalized =
                     selection.select(graph, select, residual, [&mut routes_local, route_weights], form, shape, rows, epsilon)?;
                 let masked = own.filter_routes(graph, rows, &shape.selected, routes_local.tensor())?;
@@ -2376,24 +2818,36 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
             let residual = residual.ok_or("a routed unified decode layer reads no residual")?;
             return unified_decode_general(
                 graph, layer, select, experts, down, shared, latent_down, latent_up, expert_norm, rht, planned, scope, part, weights,
-                constants, residual, sum, rows, form, shape, epsilon, probe, probe_out,
+                constants, residual, sum, rows, form, shape, epsilon, probe, probe_out, media_mask,
             );
         }
     }
     let mut stacks = ExpertStacks::of(graph, planned, scope, weights, constants, form, part)?;
     if !decode {
         let residual = residual.ok_or("a routed prefill layer reads no residual")?;
-        let selection = Selection::of(graph, planned, scope, weights, constants, form, shape)?;
-        let dimensions = selection.dimensions(shape, rows);
-        let mut routes = graph.local_for(select, "routes", &dimensions)?;
-        let mut route_weights = graph.local_for(select, "weights", &dimensions)?;
-        let (effective_routes, effective_weights) = super::apply_routed_probe(
+        let selection = Selection::of(
             graph,
-            select,
+            planned,
+            scope,
+            weights,
+            constants,
+            form,
+            shape,
+            select.is_plain(),
+            media_mask,
+        )?;
+        let dimensions = if select.is_plain() {
+            selection.plain_route_dimensions(shape, rows)
+        } else {
+            selection.dimensions(shape, rows)
+        };
+        let mut routes = select.local_routes(graph, &dimensions)?;
+        let mut route_weights = select.local_weights(graph, &dimensions)?;
+        let (effective_routes, effective_weights) = select.apply_probe(
+            graph,
             &dimensions,
             &routes,
             &route_weights,
-            "weights",
             probe,
             probe_out,
         )?;
@@ -2464,17 +2918,30 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
     }
     let residual = residual.ok_or("a routed decode layer reads no residual")?;
     let (routes_tensor, weights_tensor, base, input, reads, experts_read, mut waiting) = {
-            let selection = Selection::of(graph, planned, scope, weights, constants, form, shape)?;
-            let dimensions = selection.dimensions(shape, rows);
-            let mut routes = graph.local_for(select, "routes", &dimensions)?;
-            let mut route_weights = graph.local_for(select, "weights", &dimensions)?;
-            let (effective_routes, effective_weights) = super::apply_routed_probe(
+            let plain_input = select.is_plain();
+            let selection = Selection::of(
                 graph,
-                select,
+                planned,
+                scope,
+                weights,
+                constants,
+                form,
+                shape,
+                plain_input,
+                media_mask,
+            )?;
+            let dimensions = if plain_input {
+                selection.plain_route_dimensions(shape, rows)
+            } else {
+                selection.dimensions(shape, rows)
+            };
+            let mut routes = select.local_routes(graph, &dimensions)?;
+            let mut route_weights = select.local_weights(graph, &dimensions)?;
+            let (effective_routes, effective_weights) = select.apply_probe(
+                graph,
                 &dimensions,
                 &routes,
                 &route_weights,
-                "weights",
                 probe,
                 probe_out,
             )?;
@@ -2485,65 +2952,115 @@ pub(crate) fn general_routed_with_probe<'a, G: GraphDraft + 'a>(
             // The streamed layer and what its route leaves its later entries.
             let (routes_tensor, normalized, reads, experts_read, waiting) = match &mut streamed {
                 Some(layer) => {
-                    let Selection { norm, router_norm, router, bias, expert_scale } = &selection;
-                    let BankRoute::General { select: route, .. } = layer.route() else {
-                        return Err("a general layer's bank holds another form's route".into());
-                    };
                     let bank = layer.numbers();
                     let mut ports = layer.decode_ports(graph, rows, constants)?;
                     let mut routing = layer.part(graph, BankPart::Routing)?;
                     let mut front = layer.part(graph, BankPart::Front)?;
                     let tier = layer.route_tier(graph, &ports, constants)?;
                     let mut keys = layer.route_keys(graph)?;
-                    let select_dims = [
-                        dimensions.as_slice(),
-                        &[
-                            ("FW", bank.file_width.clone()),
-                            ("FLIGHT", bank.flight.clone()),
-                            ("RING", bank.ring_words.clone()),
-                            ("GM", bank.map_words.clone()),
-                            ("TM", tier.experts.clone()),
-                            ("P", bank.choices.clone()),
-                        ],
-                    ]
-                    .concat();
-                    // The step's sources, which the selection writes and its later
-                    // entries read.
-                    let mut locals = RouteLocals { sources: graph.local_for(route, "sources", &select_dims)? };
-                    let score = scalar(&shape.score, "a route's score code")?;
-                    let selected = graph.enqueue(
-                        route,
-                        &select_dims,
-                        routed_select_streamed::WorkflowArgs {
-                            residual: residual.into(),
-                            norm: norm.into(),
-                            router_norm: router_norm.into(),
-                            router: router.into(),
-                            bias: bias.into(),
-                            expert_scale: (&expert_scale.tensor).into(),
-                            routes: routes.tensor_mut().into(),
-                            weights: route_weights.tensor_mut().into(),
+                    let (normalized, locals) = if plain_input {
+                        let sited_mode = ports.sited();
+                        let (normalized, owned_sources) = enqueue_plain_streamed_route(
+                            graph,
+                            layer,
+                            &mut ports,
+                            &tier,
+                            &mut routing,
+                            &mut keys,
+                            &mut front,
+                            None,
+                            &selection,
+                            &dimensions,
+                            residual,
+                            &mut routes,
+                            &mut route_weights,
+                            rows,
+                            form,
+                            shape,
                             epsilon,
-                            score,
-                            normalization: scalar(&shape.normalization, "a route's normalization code")?,
-                            normalization_epsilon: form.normalization_epsilon.f32(),
-                            scale: form.scale.f32(),
-                            map: ports.map.tensor().into(),
-                            tier: (&tier.map).into(),
-                            policy: ports.policy.tensor().into(),
-                            sited: (ports.sited()).into(),
-                            step: ports.step.tensor().into(),
-                            file: ports.file.tensor_mut().into(),
-                            sources: locals.sources.tensor_mut().into(),
-                            routing: routing.tensor_mut().into(),
-                            keys: keys.tensor_mut().into(),
-                            front: front.tensor_mut().into(),
-                            land_grid: ports.land_grid.tensor_mut().into(),
-                            land_groups: layer.land_groups().into(),
-                        },
-                    )?;
+                            sited_mode,
+                            constants,
+                        )?;
+                        layer.publish_site_early(graph, &ports.policy)?;
+                        (
+                            normalized,
+                            RouteLocals {
+                                sources: owned_sources.expect("allocated local sources"),
+                            },
+                        )
+                    } else {
+                        let Selection {
+                            norm,
+                            router_norm,
+                            router,
+                            bias,
+                            media,
+                            expert_scale,
+                            ..
+                        } = &selection;
+                        let bias = bias
+                            .as_ref()
+                            .ok_or("streamed general routed select requires selection bias")?;
+                        let (media_bias, media_mask) = media
+                            .as_ref()
+                            .ok_or("streamed general routed select requires media bias/mask ports")?;
+                        let BankRoute::General { select: route, .. } = layer.route() else {
+                            return Err("a general layer's bank holds another form's route".into());
+                        };
+                        let select_dims = [
+                            dimensions.as_slice(),
+                            &[
+                                ("FW", bank.file_width.clone()),
+                                ("FLIGHT", bank.flight.clone()),
+                                ("RING", bank.ring_words.clone()),
+                                ("GM", bank.map_words.clone()),
+                                ("TM", tier.experts.clone()),
+                                ("P", bank.choices.clone()),
+                            ],
+                        ]
+                        .concat();
+                        // The step's sources, which the selection writes and its later
+                        // entries read.
+                        let mut locals =
+                            RouteLocals { sources: graph.local_for(route, "sources", &select_dims)? };
+                        let score = scalar(&shape.score, "a route's score code")?;
+                        let selected = graph.enqueue(
+                            route,
+                            &select_dims,
+                            routed_select_streamed::WorkflowArgs {
+                                residual: residual.into(),
+                                norm: norm.into(),
+                                router_norm: router_norm.into(),
+                                router: router.into(),
+                                bias: bias.into(),
+                                media_bias: media_bias.into(),
+                                media_mask: media_mask.into(),
+                                expert_scale: (&expert_scale.tensor).into(),
+                                routes: routes.tensor_mut().into(),
+                                weights: route_weights.tensor_mut().into(),
+                                epsilon,
+                                score,
+                                normalization: scalar(&shape.normalization, "a route's normalization code")?,
+                                normalization_epsilon: form.normalization_epsilon.f32(),
+                                scale: form.scale.f32(),
+                                map: ports.map.tensor().into(),
+                                tier: (&tier.map).into(),
+                                policy: ports.policy.tensor().into(),
+                                sited: (ports.sited()).into(),
+                                step: ports.step.tensor().into(),
+                                file: ports.file.tensor_mut().into(),
+                                sources: locals.sources.tensor_mut().into(),
+                                routing: routing.tensor_mut().into(),
+                                keys: keys.tensor_mut().into(),
+                                front: front.tensor_mut().into(),
+                                land_grid: ports.land_grid.tensor_mut().into(),
+                                land_groups: layer.land_groups().into(),
+                            },
+                        )?;
+                        (selected.value, locals)
+                    };
                     let reads = layer.reads(graph, &ports, &locals, constants)?;
-                    (effective_routes, selected.value, reads, bank.records.clone(), Some((layer, RoutedStep { ports, locals, routing })))
+                    (effective_routes, normalized, reads, bank.records.clone(), Some((layer, RoutedStep { ports, locals, routing })))
                 }
                 None => {
                     let normalized = selection.select(

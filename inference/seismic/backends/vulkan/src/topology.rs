@@ -11,7 +11,7 @@ use seismic_topology::{
 /// The kinds of `layout`: each memory type a kind on its heap, which the
 /// host maps where the type is mappable, through its caches where it is
 /// host-cached, and only the device reaches otherwise.
-fn layout_kinds(layout: &crate::MemoryLayout) -> Vec<KindReport> {
+pub(crate) fn layout_kinds(layout: &crate::MemoryLayout) -> Vec<KindReport> {
     (0..)
         .zip(&layout.types)
         .map(|(id, memory)| {
@@ -35,24 +35,16 @@ pub(crate) fn kinds(info: &crate::DeviceInfo) -> Vec<KindReport> {
     layout_kinds(&info.memory)
 }
 
-/// `layout`'s heaps as its report states them, pairing each heap with its
-/// discovery-time `VK_EXT_memory_budget` `heapBudget` when the device meets
-/// the floor and reports a positive budget.
-fn heaps(layout: &crate::MemoryLayout, budgets: Option<&[crate::HeapBudget]>) -> Vec<VulkanHeap> {
+/// `layout`'s physical heaps as its report states them. Dynamic
+/// `VK_EXT_memory_budget` `heapBudget` is read live through status samples,
+/// never frozen into static `DeviceTopology` capacity (#382).
+fn heaps(layout: &crate::MemoryLayout) -> Vec<VulkanHeap> {
     layout
         .heaps
         .iter()
-        .enumerate()
-        .map(|(index, heap)| {
-            let budget = budgets
-                .and_then(|budgets| budgets.get(index))
-                .map(|entry| entry.budget.min(heap.bytes))
-                .filter(|&budget| budget > 0);
-            VulkanHeap {
-                bytes: heap.bytes,
-                device_local: heap.device_local,
-                budget,
-            }
+        .map(|heap| VulkanHeap {
+            bytes: heap.bytes,
+            device_local: heap.device_local,
         })
         .collect()
 }
@@ -112,10 +104,6 @@ fn vulkan_report(description: &crate::Description) -> VulkanReport {
         crate::DeviceType::Discrete => ExecutorKind::DiscreteGpu,
         crate::DeviceType::Other => ExecutorKind::Other,
     };
-    let budgets = description
-        .floor
-        .is_ok()
-        .then(|| description.handle.heap_budgets());
     VulkanReport {
         uuid: device.uuid,
         kind,
@@ -132,7 +120,8 @@ fn vulkan_report(description: &crate::Description) -> VulkanReport {
         host_node: HostNode::Any,
         memory: VulkanMemory {
             luid: device.luid,
-            heaps: heaps(&device.memory, budgets.as_deref()),
+            heaps: heaps(&device.memory),
+            drm: None,
         },
         kinds: kinds(device),
         properties: description
@@ -187,6 +176,8 @@ mod tests {
             (only(fixtures::gb10()), fixtures::GB10_LAYOUT),
             (fixtures::strix_halo_linux_vulkan(), fixtures::RADV_LAYOUT),
             (only(fixtures::strix_halo_windows()), fixtures::STRIX_HALO_WINDOWS_LAYOUT),
+            (only(fixtures::radeon_780m_windows()), fixtures::RADEON_780M_WINDOWS_LAYOUT),
+            (only(fixtures::ryzen_7530u_windows()), fixtures::RADEON_780M_WINDOWS_LAYOUT),
             (only(fixtures::lunar_lake()), fixtures::LUNAR_LAKE_LAYOUT),
             (only(fixtures::arrow_lake_linux()), fixtures::ARROW_LAKE_ANV_LAYOUT),
             (ryzen_igpu, fixtures::RADV_LAYOUT),
@@ -199,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn heaps_record_positive_clamped_budgets_and_ignore_zero() {
+    fn heaps_report_physical_sizes_without_freezing_discovery_budgets() {
         let layout = MemoryLayout {
             heaps: vec![
                 MemoryHeap { bytes: 9_126_805_504, device_local: true },
@@ -208,15 +199,10 @@ mod tests {
             ],
             types: Vec::new(),
         };
-        let budgets = [
-            crate::HeapBudget { budget: 8_055_599_104, usage: 0 },
-            crate::HeapBudget { budget: 20 << 30, usage: 0 },
-            crate::HeapBudget { budget: 0, usage: 0 },
-        ];
-        let reported = super::heaps(&layout, Some(&budgets));
-        assert_eq!(reported[0].budget, Some(8_055_599_104));
-        assert_eq!(reported[1].budget, Some(16 << 30));
-        assert_eq!(reported[2].budget, None);
-        assert!(super::heaps(&layout, None).iter().all(|heap| heap.budget.is_none()));
+        let reported = super::heaps(&layout);
+        assert_eq!(reported.len(), 3);
+        assert_eq!((reported[0].bytes, reported[0].device_local), (9_126_805_504, true));
+        assert_eq!((reported[1].bytes, reported[1].device_local), (16 << 30, false));
+        assert_eq!((reported[2].bytes, reported[2].device_local), (256 << 20, true));
     }
 }

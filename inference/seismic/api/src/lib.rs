@@ -184,7 +184,7 @@ pub mod memory {
         enter_no_blocking_allocation,
     };
 }
-pub use seismic_runtime::probes::{carry as carry_probe_results, is_probe_invocation, probe_misses, probe_runs, serve_probe_if_asked, KeptProbe, ProbeFailure, ProbeRun, NAMESPACE as PROBE_NAMESPACE, PROBE_COMMAND, PROBE_LIMIT};
+pub use seismic_runtime::probes::{carry as carry_probe_results, has_unrun as has_unrun_probes, is_probe_invocation, probe_misses, probe_runs, serve_probe_if_asked, KeptProbe, ProbeFailure, ProbeRun, NAMESPACE as PROBE_NAMESPACE, PROBE_COMMAND, PROBE_LIMIT};
 /// What a native declaration reads of the device it runs on, `device.NAME`,
 /// and how each backend establishes it.
 pub use seismic_lang::device;
@@ -302,6 +302,27 @@ pub mod coverage {
             toolchain,
             forming,
             &requests,
+            progress,
+        )
+    }
+
+    /// Like [`form_requests`], forming each request across explicit device
+    /// `configurations` (e.g. a non-floor Vulkan `FormationTarget`).
+    pub fn form_requests_on(
+        module: &Module,
+        toolchain: &Toolchain,
+        forming: &dyn Forming,
+        requests: &[KernelRequest],
+        configurations: &[Configuration],
+        progress: &Progress,
+    ) -> Vec<Result<(), RequestFailure>> {
+        let requests = lower_requests(module, toolchain, requests);
+        seismic_runtime::native::coverage::form_requests_on(
+            module.checked(),
+            toolchain,
+            forming,
+            &requests,
+            configurations,
             progress,
         )
     }
@@ -448,12 +469,14 @@ pub fn device_block_packing(backend: BackendName) -> Option<DeviceBlockPacking> 
 }
 mod slab;
 pub use seismic_discovery::{
-    device_node, discover_processors, host_sample, pin, place_process, reset_host_sample_history,
-    volume_available, volume_identity, ColdPages, Core, Counted, DiscoveryError, FormFactor,
-    HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag, MemoryNode, ObservationError,
-    OwnReclaimed, PciLocation, PressureEvents, PressureLevel, PressureWaker, ProcessPlacement,
-    Processors, RuntimeStatus, Sample, Status, Supply, SystemIdentity, Wake,
-    WiredFigures, WiredLimit,
+    device_node, discover_processors, host_commit_headroom, host_sample, host_sample_with_limits,
+    parse_gpu_physical_identity, pin, place_process, reset_host_sample_history,
+    unplaced_processors, volume_available, volume_identity, ColdPages, Core, Counted,
+    DiscoveryError, FormFactor, HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag,
+    MemoryLimits, MemoryNode, ObservationError, OwnReclaimed, PciLocation, PressureEvents,
+    PressureLevel, PressureWaker, ProcessPlacement, Processors, PsiStallUs, RuntimeStatus, Sample,
+    Status, StoreMemoryLimit, Supply, SystemIdentity, Wake, WiredFigures, WiredLimit,
+    PSI_FULL_CRITICAL_PCT,
 };
 pub use seismic_lang::forms::MetalPacking;
 /// The threads this process may run at once (`seismic-threads`): its share
@@ -471,12 +494,15 @@ pub use seismic_runtime::native::{
     GraphPending, GraphPoint, GraphTiming, KernelPoint, NativeSpans, Point, PointPending,
 };
 pub use seismic_topology::{
-    mirrors_upload_to_device, AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize,
-    Contract, DeviceMemory, DeviceTopology, Diagnostic, DiagnosticSource, Executor, ExecutorId,
-    ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity, InterconnectKind,
-    Kind, KindId, KindMemory, Limits, NativeKind, PhysicalDevice, PhysicalDeviceId,
-    PhysicalIdentity, Reach, Reported, ReportedBy, Revision, Store, StoreId, StoreIdentity,
-    StoreKind, TransferPath, TransferPathId, VolumeId,
+    discrete_host_aperture_reserve, discrete_host_aperture_usable, mirrors_upload_to_device,
+    unified_multi_heap_device_local_reserve, vulkan_non_device_local_submit_reserve,
+    wddm_non_local_headroom, wddm_non_local_reserve, wddm_non_local_room, AccessPath,
+    AccessPathId, AllocationLimit, Availability, CacheSize,
+    Contract, DeviceMemory, DeviceTopology, Diagnostic, DiagnosticSource, DrmMemory, Executor,
+    ExecutorId, ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity,
+    InterconnectKind, Kind, KindId, KindMemory, Limits, NativeKind, PhysicalDevice,
+    PhysicalDeviceId, PhysicalIdentity, Reach, Reported, ReportedBy, Revision, Store, StoreId,
+    StoreIdentity, StoreKind, TransferPath, TransferPathId, VolumeId,
 };
 mod measurer;
 pub use measurer::{KernelIdentity, Measurer, PointKey, PointSubject};
@@ -517,6 +543,21 @@ impl Devices {
     /// Devices over a newly discovered inventory serving `paths`.
     pub fn discover(paths: &[std::path::PathBuf]) -> Result<Self, DiscoveryError> {
         seismic_runtime::devices::Devices::discover(paths).map(|inner| Self { inner })
+    }
+
+    /// Devices over a newly discovered inventory serving `paths` with
+    /// configured [`MemoryLimits`] overlaid onto all samples and opened devices.
+    pub fn discover_with_limits(
+        paths: &[std::path::PathBuf],
+        limits: MemoryLimits,
+    ) -> Result<Self, DiscoveryError> {
+        seismic_runtime::devices::Devices::discover_with_limits(paths, limits)
+            .map(|inner| Self { inner })
+    }
+
+    /// Configured memory limits active on these devices' inventory.
+    pub fn memory_limits(&self) -> &Arc<MemoryLimits> {
+        self.inner.memory_limits()
     }
 
     /// The inventory the devices are opened over.
@@ -659,12 +700,11 @@ pub struct Device {
 /// allocates nothing ([`Charges::none`]). Every allocating call takes the
 /// charges it allocates through, which carry their device, so no
 /// allocation is made that names no entry. Not `Clone`: a caller cannot
-/// keep lent charges past the lender's change ([`Device::charges`]'s
+/// accidentally keep lent charges past the lender's change ([`Device::charges`]'s
 /// minter); what allocates later is handed charges at its allocating call.
-/// What seismic forms from charges (a [`Kernel`], a `Workflow`, a
-/// feedback campaign, a `PoolCharges`) keeps a share of them for its own
-/// later allocations, so it is formed within the change it allocates for
-/// and dropped with it.
+/// Bound holders formed within a change and dropped with it (a [`Kernel`], a
+/// `Workflow`, a feedback campaign, a `PoolCharges`, or a bound executor
+/// program) explicitly retain a handle via [`Charges::share`].
 pub struct Charges {
     inner: seismic_runtime::memory::Charges,
 }
@@ -718,10 +758,10 @@ impl Charges {
         &self.inner
     }
 
-    /// The same charges, for what Seismic itself keeps that allocates
-    /// later (a kernel's calls, a workflow's runs, a campaign's): never
-    /// handed out of Seismic but inside what keeps them.
-    pub(crate) fn share(&self) -> Self {
+    /// Share these exact charges (all reached store entries, single-store
+    /// confinement, and kind confinement intact) with a bound holder formed
+    /// within the lender's change and dropped with it.
+    pub fn share(&self) -> Self {
         Self { inner: self.inner.clone() }
     }
 }
@@ -903,6 +943,20 @@ impl Device {
     /// discrete device; `None` on non-WDDM or unified devices.
     pub fn device_local_headroom(&self) -> Option<DeviceLocalHeadroom> {
         self.inner.device_local_headroom()
+    }
+    /// Live read-only Vulkan heap headroom (`left`, `device_local_left`,
+    /// `max_block_left`) on a unified Vulkan device, for per-block elastic
+    /// bank growth guards; `None` on discrete or non-Vulkan devices.
+    pub fn unified_heap_headroom(&self) -> Option<memory::Grant> {
+        self.inner.unified_heap_headroom()
+    }
+    /// Configured RAM/VRAM limits active on the inventory this device was opened from.
+    pub fn memory_limits(&self) -> &Arc<MemoryLimits> {
+        self.inner.memory_limits()
+    }
+    /// Fresh host RAM sample read with this device's configured host limits.
+    pub fn host_sample(&self) -> HostSample {
+        self.inner.host_sample()
     }
     /// Ensure the device's command queue can hold at least `count` uncompleted
     /// command buffers at once. On Metal, sizes or grows the idle
@@ -1655,6 +1709,13 @@ impl Timeline<timeline::Parks> {
     /// The device's loss where it cannot say.
     pub fn reached(&self, value: u64) -> Result<bool, ExecutionError> {
         self.host.reached(value)
+    }
+
+    /// Wait at most `timeout` for the device to reach the park or publication
+    /// that took `value`, after which every device write before it is visible
+    /// to the host; whether it did, or the device's loss where it cannot say.
+    pub fn wait(&self, value: u64, timeout: std::time::Duration) -> Result<bool, ExecutionError> {
+        self.host.wait(value, timeout)
     }
 
     /// The value the device has raised the timeline to; the device's loss
@@ -3796,6 +3857,29 @@ impl NativeGraphMetadata {
         })
     }
 
+    /// `NativeGraph::local`.
+    pub fn local<D: Clone>(
+        &mut self,
+        element: Element,
+        extents: &[D],
+    ) -> Result<NativePort, NativeGraphMetadataError>
+    where
+        Dim: From<D>,
+    {
+        let extents = extents.iter().cloned().map(Dim::from).collect::<Vec<_>>();
+        let values = extents.iter().map(Dim::recorded).collect::<Vec<_>>();
+        let inner = self
+            .inner
+            .port(element.id(), &values, true, false)
+            .map_err(NativeGraphMetadataError::Tensor)?;
+        Ok(NativePort {
+            tensor: WorkflowTensor {
+                inner: inner.reference(),
+            },
+            inner,
+        })
+    }
+
     fn entry_key<E: Entry>(
         &self,
         elements: &[(&str, Element)],
@@ -4004,6 +4088,18 @@ impl NativeGraphMetadata {
     ) -> Result<(), NativeGraphMetadataError> {
         self.inner
             .store(result.inner, port.inner)
+            .map_err(NativeGraphMetadataError::Workflow)
+    }
+
+    /// `NativeGraph::store_slice`.
+    pub fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), NativeGraphMetadataError> {
+        self.inner
+            .store_slice(result.inner, port.inner, leading_offset)
             .map_err(NativeGraphMetadataError::Workflow)
     }
 
@@ -4520,6 +4616,18 @@ impl NativeGraph {
         })
     }
 
+    /// Declare a graph-local workspace tensor descriptor writable by
+    /// [`Self::store_slice`].
+    pub fn local(&mut self, element: Element, extents: &[u64]) -> Result<NativePort, TensorError> {
+        let inner = self.inner.local(element.id(), extents)?;
+        Ok(NativePort {
+            tensor: WorkflowTensor {
+                inner: inner.reference(),
+            },
+            inner,
+        })
+    }
+
     /// Declare graph-owned mutable storage using a checked tensor parameter.
     /// The entry contract derives its representation and extents from the
     /// supplied dimension values; callers provide no independent shape.
@@ -4641,6 +4749,19 @@ impl NativeGraph {
         port: &NativePort,
     ) -> Result<(), WorkflowError> {
         self.inner.store(result.inner, port.inner)
+    }
+
+    /// Write the node result `result` directly into a leading-axis slice of
+    /// `port` (external or graph-local workspace port) starting at
+    /// `leading_offset` rows, zero-copy.
+    pub fn store_slice(
+        &mut self,
+        result: &WorkflowTensor,
+        port: &NativePort,
+        leading_offset: u64,
+    ) -> Result<(), WorkflowError> {
+        self.inner
+            .store_slice(result.inner, port.inner, leading_offset)
     }
 
     /// Declare an operand carry of `rows` rows of `width` values, rounded
@@ -4807,6 +4928,16 @@ impl NativeGraphPlan {
     pub fn new_outputs(&self, charges: &Charges) -> Result<NativeGraphOutputs, TensorError> {
         self.inner
             .new_outputs(charges.inner())
+            .map(|inner| NativeGraphOutputs { inner })
+    }
+    /// A run's outputs backed by the shared `arena` (exact counterpart of
+    /// [`Self::new_slot_in`]).
+    pub fn new_outputs_in(
+        &self,
+        arena: &NativeExecutionArena,
+    ) -> Result<NativeGraphOutputs, WorkflowError> {
+        self.inner
+            .new_outputs_in(&arena.inner)
             .map(|inner| NativeGraphOutputs { inner })
     }
     pub fn bindings(&self) -> NativeGraphBindings {
@@ -5269,6 +5400,13 @@ pub struct NativeGraphOutputs {
 }
 
 impl NativeGraphOutputs {
+    /// Reset a completed run's outputs in place for reuse by the same plan
+    /// after all exported tensor handles have been released.
+    pub fn reuse(self) -> Result<Self, WorkflowError> {
+        self.inner
+            .reuse()
+            .map(|inner| NativeGraphOutputs { inner })
+    }
     pub fn recycle(self) -> Result<NativeGraphFamilyOutputSlot, WorkflowError> {
         self.inner
             .recycle()
@@ -5666,6 +5804,21 @@ pub struct PipelinedAllReduceDagTokens {
     pub reduce_done: DagNode,
 }
 
+/// Dynamic timeline binding passed to [`CompiledWholeStep::launch_with_timelines`]
+/// matching the compiled sequence's `Wait` / `Signal` timeline operations in
+/// exact order.
+#[derive(Clone)]
+pub enum WholeStepTimelineBinding {
+    Wait {
+        timeline: Timeline<timeline::Gate>,
+        value: u64,
+    },
+    Signal {
+        timeline: Timeline<timeline::Reached>,
+        value: u64,
+    },
+}
+
 /// Immutable, pre-validated whole-step CUDA `DirectGraph` replay descriptor
 /// launching in one `cuGraphLaunch` without per-step sequence reconstruction.
 pub struct CompiledWholeStep {
@@ -5683,6 +5836,38 @@ impl CompiledWholeStep {
     pub fn launch(&self) -> Result<NativeGraphCompletion, CallError> {
         self.inner
             .launch()
+            .map(|inner| NativeGraphCompletion { inner })
+    }
+
+    /// Launch this compiled whole-step graph after updating its dynamic
+    /// `Wait`/`Signal` timeline word nodes via `cuGraphExecBatchMemOpNodeSetParams`.
+    pub fn launch_with_timelines(
+        &self,
+        bindings: &[WholeStepTimelineBinding],
+    ) -> Result<NativeGraphCompletion, CallError> {
+        if bindings.is_empty() {
+            return self.launch();
+        }
+        let runtime_bindings: Vec<seismic_runtime::native::graph::WholeStepTimelineBinding> =
+            bindings
+                .iter()
+                .map(|b| match b {
+                    WholeStepTimelineBinding::Wait { timeline, value } => {
+                        seismic_runtime::native::graph::WholeStepTimelineBinding::Wait {
+                            timeline: Arc::clone(&timeline.host),
+                            value: *value,
+                        }
+                    }
+                    WholeStepTimelineBinding::Signal { timeline, value } => {
+                        seismic_runtime::native::graph::WholeStepTimelineBinding::Signal {
+                            timeline: Arc::clone(&timeline.host),
+                            value: *value,
+                        }
+                    }
+                })
+                .collect();
+        self.inner
+            .launch_with_timelines(&runtime_bindings)
             .map(|inner| NativeGraphCompletion { inner })
     }
 }
@@ -7227,6 +7412,45 @@ mod transfer_tests {
             matches!(err, TransferError::Run(_)),
             "expected TransferError::Run, got {err:?}"
         );
+    }
+
+    #[test]
+    fn charges_share_preserves_entries_and_confinement() {
+        let devices = Devices::discover(&[]).expect("devices are discovered");
+        let device = devices
+            .open_backend(BackendName::Cpu)
+            .expect("cpu device opens");
+
+        // `Charges::none` stays unallocating when shared.
+        let none = Charges::none(&device);
+        let shared_none = none.share();
+        for contract in Contract::ALL {
+            assert!(shared_none.entry(contract).is_none());
+        }
+
+        // `device.charges` preserves every minted entry when shared.
+        let tally = Arc::new(memory::Tally::unbounded(StoreIdentity::HostRam));
+        let full = device.charges(|_| tally.clone());
+        let shared_full = full.share();
+        for contract in Contract::ALL {
+            assert_eq!(
+                shared_full.entry(contract).map(|e| e.store().clone()),
+                full.entry(contract).map(|e| e.store().clone()),
+            );
+        }
+
+        // Single-store `charges_in` preserves its entry when shared.
+        let single = device.charges_in(Contract::DeviceOnly, tally);
+        let shared_single = single.share();
+        assert_eq!(
+            shared_single
+                .entry(Contract::DeviceOnly)
+                .map(|e| e.store().clone()),
+            Some(StoreIdentity::HostRam)
+        );
+        let alloc = Tensor::zeros(&shared_single, Element::f32(), &[4])
+            .expect("shared charges allocate through the preserved entry");
+        assert!(alloc.extents() == [4]);
     }
 }
 

@@ -23,6 +23,15 @@ use spirv_tools::val::Validator;
 /// The GLSL compiler this crate links (pinned in its manifest).
 pub const GLSLANG_RELEASE: &str = "glslang 0.8.1+275822a";
 
+/// Opt-in environment variable that enables `VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR`
+/// on Vulkan compute pipelines (used by tuning/evaluation spill checks).
+///
+/// Pipeline statistics are never read during model loading, assessment, or
+/// inference, and enabling `CAPTURE_STATISTICS_KHR` unconditionally triggers
+/// an AMDVLK/LLPC access violation (`0xC0000005`) inside `vkCreateComputePipelines`
+/// on large packed compute modules (Issue #355).
+pub const PIPELINE_STATISTICS_ENV: &str = "MAGNITUDE_PIPELINE_STATISTICS";
+
 /// Everything besides the source that determines a formed module: the
 /// compiler, target, seal passes and the device info they and the driver
 /// consume (§7.5), and what every pipeline on the device is created with
@@ -36,17 +45,33 @@ pub(crate) fn formation(device: &Device) -> String {
     )
 }
 
-/// What every pipeline on `device` is created with besides what its
-/// operation adds: statistics capture, where the device reports statistics.
-/// A driver may key a pipeline's cache data by it, so a load creates its
-/// pipelines with it as their compile did, and it is part of the formation
-/// identity, so no load meets data created without it.
-fn created_with(device: &Device) -> vk::PipelineCreateFlags {
-    if device.inner.executables.is_some() {
+/// Whether pipeline statistics capture was opted into via
+/// [`PIPELINE_STATISTICS_ENV`].
+fn capture_statistics_requested() -> bool {
+    std::env::var_os(PIPELINE_STATISTICS_ENV).is_some()
+}
+
+/// Pipeline creation flags derived from device capability (`has_executables`)
+/// and explicit capture opt-in (`capture_statistics`).
+fn pipeline_create_flags(has_executables: bool, capture_statistics: bool) -> vk::PipelineCreateFlags {
+    if has_executables && capture_statistics {
         vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
     } else {
         vk::PipelineCreateFlags::empty()
     }
+}
+
+/// What every pipeline on `device` is created with besides what its
+/// operation adds: statistics capture only when explicitly requested via
+/// [`PIPELINE_STATISTICS_ENV`] and supported by the device. A driver may key a
+/// pipeline's cache data by it, so a load creates its pipelines with it as
+/// their compile did, and it is part of the formation identity, so no load
+/// meets data created without it.
+fn created_with(device: &Device) -> vk::PipelineCreateFlags {
+    pipeline_create_flags(
+        device.inner.executables.is_some(),
+        capture_statistics_requested(),
+    )
 }
 
 /// The part of every formation identity the compiler determines: glslang,
@@ -124,6 +149,22 @@ fn assembly(module: &[u32]) -> Result<String, NativeCompilationError> {
         .expect("a disassembly not printed is returned"))
 }
 
+/// Shader-level opt-in directive requesting call inlining in shipped SPIR-V
+/// regardless of the device's global `inline_calls` setting.
+///
+/// GLSL ignores unrecognized `#pragma` directives silently. Streaming landing
+/// shaders (`lib/streaming/land.glsl`) include this top-level directive so
+/// helper calls crossing `barrier()` and Workgroup LDS boundaries are always
+/// inlined (avoiding cross-call races on Windows `amdvlk64.dll` LLPC,
+/// Issue #355) without turning on global `InlineExhaustive` for general
+/// kernels (which crashes `amdvlk64.dll` LLPC in `vkCreateComputePipelines`,
+/// Issues #469/#473).
+pub const INLINE_CALLS_PRAGMA: &str = "#pragma seismic_inline_calls";
+
+fn requests_inline_calls(source: &str) -> bool {
+    source.lines().any(|line| line.trim() == INLINE_CALLS_PRAGMA)
+}
+
 /// [`compile`]'s module, and whether it reads its subgroups on some device:
 /// as formed for `environment`, or through a 32-lane hardware join, which
 /// is a subgroup operation on 64 lanes.
@@ -174,8 +215,9 @@ fn compiled(
     let reads_subgroups = !joins.is_empty() || uniformity::reads_subgroups(&sealed).map_err(malformed)?;
     let merges_returns =
         findings.relies_on_maximal_reconvergence && environment.merge_maximal_reconvergence_returns;
+    let inline_calls = environment.inline_calls || requests_inline_calls(source);
     Ok((
-        shipped(sealed, &joins, merges_returns, environment.inline_calls)?,
+        shipped(sealed, &joins, merges_returns, inline_calls)?,
         reads_subgroups,
     ))
 }
@@ -1398,18 +1440,62 @@ impl DirectModule {
     /// constants (the workgroup size, ids 0..3, then the rest), as the
     /// driver compiled them, and their pipeline cache data, which
     /// [`DirectModule::load`] may create them from without compiling. A
-    /// pipeline-creation failure is a toolchain failure. Every pipeline's
-    /// statistics are read from the driver, here and on a load alike, so
-    /// the artifact carries none.
+    /// pipeline-creation failure is a toolchain failure. Pipeline statistics
+    /// are captured and read only when opted into ([`PIPELINE_STATISTICS_ENV`]).
     pub fn compile(
         device: &Device,
         entries: &[(&[u32], &ProgramEntry)],
+    ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
+        Self::compile_with_flags(device, entries, created_with(device))
+    }
+
+    /// Like [`Self::compile`], but unconditionally captures pipeline executable
+    /// statistics when the device supports `VK_KHR_pipeline_executable_properties`.
+    /// Used by the register-file device probes (`probe::registers`).
+    pub(crate) fn compile_with_statistics(
+        device: &Device,
+        entries: &[(&[u32], &ProgramEntry)],
+    ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
+        Self::compile_with_flags(
+            device,
+            entries,
+            pipeline_create_flags(device.inner.executables.is_some(), true),
+        )
+    }
+
+    /// Like [`Self::compile`], but requests an explicit `required_subgroup_size`
+    /// (for testing 64-lane subgroup paths on hardware whose subgroup size
+    /// range spans `[32, 64]`).
+    #[cfg(test)]
+    pub(crate) fn compile_with_subgroup_size(
+        device: &Device,
+        entries: &[(&[u32], &ProgramEntry)],
+        required_subgroup_size: Option<u32>,
+    ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
+        Self::compile_with_options(device, entries, created_with(device), required_subgroup_size)
+    }
+
+    fn compile_with_flags(
+        device: &Device,
+        entries: &[(&[u32], &ProgramEntry)],
+        flags: vk::PipelineCreateFlags,
+    ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
+        let required_subgroup_size = device.info().requires_subgroup_size().then_some(SUBGROUP_WIDTH);
+        Self::compile_with_options(device, entries, flags, required_subgroup_size)
+    }
+
+    fn compile_with_options(
+        device: &Device,
+        entries: &[(&[u32], &ProgramEntry)],
+        flags: vk::PipelineCreateFlags,
+        required_subgroup_size: Option<u32>,
     ) -> Result<(Self, Vec<u8>), NativeCompilationError> {
         let (mut module, data) = Self::created(
             device,
             entries,
             &[],
-            vk::PipelineCreateFlags::empty(),
+            flags,
+            required_subgroup_size,
             |vulkan, cache| {
                 crate::instance::enumerate_bounded::<usize, u8>(
                     "vkGetPipelineCacheData",
@@ -1426,7 +1512,9 @@ impl DirectModule {
             },
         )?
         .expect("a creation that may compile never reports that it would have to");
-        module.read_statistics()?;
+        if flags.contains(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR) {
+            module.read_statistics()?;
+        }
         Ok((module, data))
     }
 
@@ -1441,17 +1529,22 @@ impl DirectModule {
         entries: &[(&[u32], &ProgramEntry)],
         pipelines: &[u8],
     ) -> Result<Option<Self>, NativeCompilationError> {
+        let flags = vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED | created_with(device);
+        let required_subgroup_size = device.info().requires_subgroup_size().then_some(SUBGROUP_WIDTH);
         let Some((mut module, ())) = Self::created(
             device,
             entries,
             pipelines,
-            vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED,
+            flags,
+            required_subgroup_size,
             |_, _| Ok(()),
         )?
         else {
             return Ok(None);
         };
-        module.read_statistics()?;
+        if flags.contains(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR) {
+            module.read_statistics()?;
+        }
         Ok(Some(module))
     }
 
@@ -1464,6 +1557,7 @@ impl DirectModule {
         entries: &[(&[u32], &ProgramEntry)],
         kept: &[u8],
         flags: vk::PipelineCreateFlags,
+        required_subgroup_size: Option<u32>,
         after: impl FnOnce(&ash::Device, vk::PipelineCache) -> Result<T, NativeCompilationError>,
     ) -> Result<Option<(Self, T)>, NativeCompilationError> {
         let mut module = Self {
@@ -1479,7 +1573,7 @@ impl DirectModule {
             )
         }
         .map_err(|error| toolchain(format!("vkCreatePipelineCache failed: {error}")))?;
-        let created = module.create(cache, entries, flags).and_then(|served| {
+        let created = module.create(cache, entries, flags, required_subgroup_size).and_then(|served| {
             served
                 .then(|| after(vulkan, cache))
                 .transpose()
@@ -1496,6 +1590,7 @@ impl DirectModule {
         cache: vk::PipelineCache,
         entries: &[(&[u32], &ProgramEntry)],
         flags: vk::PipelineCreateFlags,
+        required_subgroup_size: Option<u32>,
     ) -> Result<bool, NativeCompilationError> {
         let device = self.device.clone();
         for (words, entry) in entries {
@@ -1503,9 +1598,9 @@ impl DirectModule {
             // validator does not know.
             let pipeline = if device.properties().fma_32.holds() {
                 let bound = seal::fma_khr(words).map_err(malformed)?;
-                self.pipeline(cache, &bound, entry, flags)?
+                self.pipeline(cache, &bound, entry, flags, required_subgroup_size)?
             } else {
-                self.pipeline(cache, words, entry, flags)?
+                self.pipeline(cache, words, entry, flags, required_subgroup_size)?
             };
             let Some(pipeline) = pipeline else {
                 return Ok(false);
@@ -1521,6 +1616,7 @@ impl DirectModule {
         words: &[u32],
         entry: &ProgramEntry,
         flags: vk::PipelineCreateFlags,
+        required_subgroup_size: Option<u32>,
     ) -> Result<Option<vk::Pipeline>, NativeCompilationError> {
         // Whether the module as shipped for this device reads its
         // subgroups; [`form`] also held its launch to whole ones where only
@@ -1554,7 +1650,7 @@ impl DirectModule {
             .map_entries(&entries)
             .data(&data);
         let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-            .required_subgroup_size(SUBGROUP_WIDTH);
+            .required_subgroup_size(required_subgroup_size.unwrap_or(SUBGROUP_WIDTH));
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .flags(if full {
                 vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS
@@ -1565,13 +1661,13 @@ impl DirectModule {
             .module(shader)
             .name(c"main")
             .specialization_info(&specialization);
-        let stage = if self.device.info().requires_subgroup_size() {
+        let stage = if required_subgroup_size.is_some() {
             stage.push_next(&mut subgroup)
         } else {
             stage
         };
         let info = vk::ComputePipelineCreateInfo::default()
-            .flags(flags | created_with(&self.device))
+            .flags(flags)
             .stage(stage)
             .layout(inner.layout);
         let created = {
@@ -1596,9 +1692,10 @@ impl DirectModule {
     }
 
     /// The statistics of launch `launch`'s pipeline, as the driver reports
-    /// them.
+    /// them; empty when statistics capture was not enabled
+    /// ([`PIPELINE_STATISTICS_ENV`]).
     pub fn statistics(&self, launch: usize) -> &[ProgramStatistic] {
-        &self.statistics[launch]
+        self.statistics.get(launch).map_or(&[], Vec::as_slice)
     }
 
     /// Read every pipeline's statistics. The module holds its pipelines
@@ -2478,6 +2575,47 @@ mod tests {
         );
     }
 
+    /// A shader declaring top-level `#pragma seismic_inline_calls` inlines all
+    /// helper calls (including early-return helpers) even when the device
+    /// environment has `inline_calls: false` (e.g. `AMD_PROPRIETARY`), while
+    /// shaders without the pragma (or with it commented out) keep their calls
+    /// untouched.
+    #[test]
+    fn a_shader_with_inline_calls_pragma_inlines_when_env_inline_calls_is_false() {
+        const OP_FUNCTION_CALL: u32 = 57;
+        let calls = |module: &[u32]| {
+            seal::instructions(module)
+                .expect("valid module")
+                .into_iter()
+                .filter(|instruction| instruction.opcode == OP_FUNCTION_CALL)
+                .count()
+        };
+        let helper = "uint64_t early_helper(uint x) { if (x == 0u) return 0ul; return uint64_t(x) + 1ul; }";
+        let body = "data.x[gl_WorkGroupID.x] = early_helper(gl_WorkGroupID.x);";
+        let amd_env = seal::Environment {
+            maximal_reconvergence: true,
+            merge_maximal_reconvergence_returns: true,
+            inline_calls: false,
+            ..ENVIRONMENT
+        };
+
+        let with_pragma = source(&format!("{INLINE_CALLS_PRAGMA}\n{helper}"), body);
+        let inlined = compile(&with_pragma, "probe", amd_env).expect("compiles with pragma");
+        validate(&inlined).expect("valid SPIR-V");
+        assert_eq!(
+            calls(&inlined),
+            0,
+            "expected `#pragma seismic_inline_calls` to inline all helper calls even when env.inline_calls is false"
+        );
+
+        let commented_pragma = source(&format!("// {INLINE_CALLS_PRAGMA}\n{helper}"), body);
+        let kept = compile(&commented_pragma, "probe", amd_env).expect("compiles with commented pragma");
+        assert!(
+            calls(&kept) > 0,
+            "commented pragma must not trigger call inlining when env.inline_calls is false"
+        );
+    }
+
     /// Shaders opting into `#pragma use_vulkan_memory_model` compile to valid
     /// `OpMemoryModel PhysicalStorageBuffer64 Vulkan` SPIR-V (`spirv-val`
     /// clean) with `VulkanMemoryModel` + `VulkanMemoryModelDeviceScope`,
@@ -2605,5 +2743,33 @@ void main() { SEISMIC_KERNEL(); }
                 "{name}: expected coherent load to emit MakePointerVisible|NonPrivatePointer"
             );
         }
+    }
+
+    /// Regression for Issue #355: `CAPTURE_STATISTICS_KHR` must be opt-in
+    /// (`MAGNITUDE_PIPELINE_STATISTICS`) so normal model loads and assessments
+    /// never trigger the AMDVLK/LLPC `0xC0000005` crash inside
+    /// `vkCreateComputePipelines`, while explicit capture (probes / opt-in)
+    /// sets the flag when the device supports executable properties.
+    #[test]
+    fn pipeline_statistics_capture_is_opt_in() {
+        assert_eq!(
+            pipeline_create_flags(true, false),
+            vk::PipelineCreateFlags::empty(),
+            "default pipeline creation must not set CAPTURE_STATISTICS_KHR"
+        );
+        assert_eq!(
+            pipeline_create_flags(false, true),
+            vk::PipelineCreateFlags::empty(),
+            "devices without executable properties must not set CAPTURE_STATISTICS_KHR"
+        );
+        assert_eq!(
+            pipeline_create_flags(true, true),
+            vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR,
+            "explicit opt-in on capable devices must set CAPTURE_STATISTICS_KHR"
+        );
+        assert_eq!(
+            pipeline_create_flags(false, false),
+            vk::PipelineCreateFlags::empty()
+        );
     }
 }

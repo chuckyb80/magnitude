@@ -43,7 +43,8 @@ pub(crate) use target::{
     AttentionHistoryKernels, AttentionKernels, BankCombine, BankExpansionPart, DenseDecodeKernels, BankRouteForm, BankRouteKernels, DevicePlacement,
     BankSite, SiteAdmission, SiteForm,
     DenseExpansionKernel, DenseKernels, ExpertBankKernels, ExpertKernels, ExpertOutputNormKernels,
-    GatedPostNormKernels, GeneralRoutedKernels, GeneralRoutedTailKernel, NGramKernels,
+    GatedPostNormKernels, GeneralRoutedKernels, GeneralRoutedSelectKernel, GeneralRoutedTailKernel,
+    NGramKernels,
     NGramOutputKernel, ParallelKernels, PerLayerEntryKernels, PerLayerKernels,
     PostNormKernels, ProgressiveReadoutKernels, ReadoutHeadKernels, ReadoutKernels,
     KimiKernels, RecurrentFormKernels, RecurrentKernels, RecurrentStepKernels, RoutedDecodeKernels,
@@ -87,8 +88,8 @@ use magnitude_kernels::{
     routed_experts_up, routed_gate_up, routed_group, routed_output, routed_route,
     routed_route_shared, routed_scatter, routed_select, routed_up, sample_rows, shape_rows,
     short_conv_project, short_conv_rows, state_space_chunk, state_space_gate, state_space_step,
-    vision_attention, vision_clamp, vision_gated_convolution, vision_linear, vision_norm,
-    vision_patch_stem, vision_pool, vision_position, widen_rows,
+    vision_attention, vision_clamp, vision_frame, vision_gated_convolution, vision_linear,
+    vision_norm, vision_patch_stem, vision_pool, vision_position, widen_rows,
 };
 use seismic::{BackendName, DType, Device, Element, NativeKernel, Tensor};
 use std::{collections::HashMap, fmt};

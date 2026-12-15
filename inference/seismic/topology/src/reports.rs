@@ -18,7 +18,7 @@ use crate::model::{
     InterconnectKind, Limits, NativeAllocations, OwnKind, OwnPath, PhysicalDeviceId,
     PhysicalIdentity, Reported, ReportedBy, Revision, StoreId, StoreKind, VolumeId,
 };
-use crate::placement::{is_window, place, Contract};
+use crate::placement::{is_secondary_window_heap, is_window, place, Contract};
 use crate::processors::{HostNode, Processors};
 use crate::selector::ExecutorSelector;
 use crate::system::SystemIdentity;
@@ -207,6 +207,23 @@ pub struct VulkanMemory {
     /// the device to the dedicated memory the OS reports for its adapter.
     pub luid: Option<[u8; 8]>,
     pub heaps: Vec<VulkanHeap>,
+    /// Structural DRM memory limits read from Linux sysfs (`mem_info_vram_total`
+    /// and `mem_info_gtt_total`), when reported by the kernel driver (e.g.
+    /// `amdgpu` APUs). Static kernel/BIOS ceilings, never transient live
+    /// cross-process dips (#382, #492).
+    pub drm: Option<DrmMemory>,
+}
+
+/// Structural GPU memory limits reported by the Linux DRM kernel driver in
+/// sysfs (`mem_info_vram_total`, `mem_info_gtt_total`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrmMemory {
+    /// Dedicated / BIOS-carved VRAM (`mem_info_vram_total`), excluded from
+    /// Linux `/proc/meminfo` `MemTotal`.
+    pub vram_total: u64,
+    /// Host-backed GTT aperture ceiling (`mem_info_gtt_total`, bounded by
+    /// `ttm.pages_limit` / `amdgpu.gttsize`).
+    pub gtt_total: u64,
 }
 
 #[derive(Debug)]
@@ -214,12 +231,6 @@ pub struct VulkanHeap {
     pub bytes: u64,
     /// `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`.
     pub device_local: bool,
-    /// `VK_EXT_memory_budget` `heapBudget` observed at discovery (`None` when
-    /// unreported, e.g. in static fixtures). On Windows WDDM this is
-    /// permanently below `bytes` even on an idle GPU (~10–15% OS carve-out);
-    /// static `Grant` sizing caps at this budget so catalog assessment agrees
-    /// with live `VK_EXT_memory_budget` headroom.
-    pub budget: Option<u64>,
 }
 
 /// One display adapter as the OS reports it.
@@ -230,10 +241,9 @@ pub struct AdapterReport {
     /// Memory the OS reports as dedicated to the adapter, which it does not
     /// manage.
     pub dedicated: u64,
-    /// WDDM's per-process local video memory budget
-    /// (`IDXGIAdapter3::QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)`
-    /// `Budget`), when available on Windows.
-    pub local_budget: Option<u64>,
+    /// Shared system memory WDDM permits the adapter to map
+    /// (`DXGI_ADAPTER_DESC1::SharedSystemMemory`), typically 50% of RAM.
+    pub shared: u64,
 }
 
 #[derive(Debug)]
@@ -435,6 +445,10 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             (DeviceMemory::Host, PhysicalIdentity::Uuid(uuid)) => {
                 dedicated(&reports.adapters, adapter_luid(reports, *uuid))
                     .map(|bytes| Reported::new(bytes, ReportedBy::DxgiDedicatedMemory))
+                    .or_else(|| {
+                        drm_vram_total(reports, *uuid)
+                            .map(|bytes| Reported::new(bytes, ReportedBy::LinuxDrmVramTotal))
+                    })
             }
             (DeviceMemory::Own, identity) => own
                 .iter()
@@ -476,7 +490,11 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             driver: reports.os_build.clone(),
             limits: Limits {
                 max_allocation: AllocationLimit::AddressSpace(reports.cpu.max_allocation),
-                allocations: Ok(NativeAllocations { least: 0, granularity: reports.page }),
+                allocations: Ok(NativeAllocations {
+                    least: 0,
+                    granularity: reports.page,
+                    max_allocation: reports.cpu.max_allocation,
+                }),
             },
             tensor_operations: false,
             prefers_direct_prefill: false,
@@ -527,7 +545,11 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     by: ReportedBy::MetalMaxBufferLength,
                 },
                 // Its buffers are mappings of whole host pages.
-                allocations: Ok(NativeAllocations { least: 0, granularity: reports.page }),
+                allocations: Ok(NativeAllocations {
+                    least: 0,
+                    granularity: reports.page,
+                    max_allocation: metal.max_allocation,
+                }),
             },
             tensor_operations: metal.tensor_operations,
             prefers_direct_prefill: false,
@@ -600,7 +622,11 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     bytes: cuda.max_allocation,
                     by: ReportedBy::CudaTotalMemory,
                 },
-                allocations: Ok(NativeAllocations { least: 0, granularity: cuda.allocation_granularity }),
+                allocations: Ok(NativeAllocations {
+                    least: 0,
+                    granularity: cuda.allocation_granularity,
+                    max_allocation: cuda.max_allocation,
+                }),
             },
             tensor_operations: false,
             prefers_direct_prefill: cuda.prefers_direct_prefill,
@@ -624,32 +650,49 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                 |_| None,
             )),
             Some(usable) => {
-                // On Windows WDDM, `cuMemGetInfo` does not enforce WDDM's
-                // per-process local VRAM budget; cap usable VRAM at DXGI's
-                // `Budget` and attach a live `DxgiLocalBudget` grant source so
-                // `cuMemAlloc` never triggers silent CUDA Sysmem Fallback.
-                let wddm_budget = local_budget(&reports.adapters, cuda.luid);
-                let grant_bytes = match wddm_budget {
-                    Some(budget) if budget < usable => {
-                        Reported::new(budget, ReportedBy::DxgiLocalBudget)
-                    }
-                    _ => Reported::new(usable, ReportedBy::CudaUsableMemory),
-                };
+                // Static `DeviceTopology` capacity stays equal to physical
+                // usable VRAM (`CudaUsableMemory`) so a momentary dip at
+                // discovery time never permanently caps usable VRAM (#382).
+                // On Windows WDDM (`cuda.luid` matched to a DXGI adapter),
+                // attach a live `GrantSource::DxgiLocalBudget` so status
+                // readings enforce WDDM's per-process local VRAM budget
+                // dynamically at runtime.
                 let status = cuda
                     .luid
-                    .filter(|_| wddm_budget.is_some())
+                    .filter(|luid| reports.adapters.iter().any(|adapter| adapter.luid == *luid))
                     .map(|luid| GrantSource::DxgiLocalBudget { luid });
+                // On Windows WDDM (`cuda.luid` matched to a DXGI adapter with
+                // `SharedSystemMemory > 0`), bound the discrete `HostRam`
+                // access path (`Contract::Shared`/`Upload`/`Words`) by WDDM's
+                // static `SharedSystemMemory` ceiling and attach a live
+                // `GrantSource::DxgiNonLocalBudget` so static assessment, live
+                // preview, and runtime enforcement share the same non-local
+                // aperture ceiling. Non-WDDM CUDA (Linux, Windows TCC) stays
+                // ungranted.
+                let host = match cuda.luid.and_then(|luid| {
+                    shared_system_memory(&reports.adapters, Some(luid)).map(|shared| (luid, shared))
+                }) {
+                    Some((luid, shared)) => executor.granted(
+                        host_ram,
+                        Grant {
+                            bytes: Reported::new(shared, ReportedBy::DxgiSharedSystemMemory),
+                            kind: GrantKind::DiscreteHostAperture,
+                        },
+                        Some(GrantSource::DxgiNonLocalBudget { luid }),
+                    ),
+                    None => executor.ungranted(host_ram),
+                };
                 KindPaths::Own {
                     device: executor.granted(
                         own.expect("a CUDA device whose memory is its own has a store")
                             .0,
                         Grant {
-                            bytes: grant_bytes,
+                            bytes: Reported::new(usable, ReportedBy::CudaUsableMemory),
                             kind: GrantKind::DeviceOpened,
                         },
                         status,
                     ),
-                    host: executor.ungranted(host_ram),
+                    host,
                 }
             }
         };
@@ -698,7 +741,11 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     bytes: vulkan.max_allocation,
                     by: ReportedBy::VulkanMaxAllocation,
                 },
-                allocations: vulkan.least_object.clone().map(|least| NativeAllocations { least, granularity: 1 }),
+                allocations: vulkan.least_object.clone().map(|least| NativeAllocations {
+                    least,
+                    granularity: 1,
+                    max_allocation: vulkan.max_allocation,
+                }),
             },
             tensor_operations: false,
             prefers_direct_prefill: false,
@@ -719,18 +766,20 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
         // imported host pages.
         let alike = match decided {
             Decided::Host => {
-                let raw_total = heaps.heaps.iter().map(|heap| heap.bytes).sum::<u64>();
-                let budgeted_total = heaps
-                    .heaps
+                let included = (0..heaps.heaps.len())
+                    .filter(|&index| !is_secondary_window_heap(&vulkan.kinds, index))
+                    .collect::<Vec<_>>();
+                let raw_total = included
                     .iter()
-                    .map(|heap| heap.budget.map_or(heap.bytes, |budget| budget.min(heap.bytes)))
+                    .map(|&index| heaps.heaps[index].bytes)
                     .sum::<u64>();
-                let total = if budgeted_total < raw_total {
-                    Reported::new(budgeted_total, ReportedBy::VulkanHeapBudget)
-                } else {
-                    Reported::new(raw_total, ReportedBy::VulkanHeaps)
+                let bounded_total = match heaps.drm {
+                    Some(drm) if drm.vram_total > 0 || drm.gtt_total > 0 => {
+                        raw_total.min(drm.vram_total.saturating_add(drm.gtt_total))
+                    }
+                    _ => raw_total,
                 };
-                let all = (0..heaps.heaps.len()).collect::<Vec<_>>();
+                let total = Reported::new(bounded_total, ReportedBy::VulkanHeaps);
                 Some(host_class_paths(
                     &mut executor,
                     own,
@@ -741,7 +790,7 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                     |before| {
                         Some(GrantSource::VulkanHeaps {
                             uuid: vulkan.uuid,
-                            heaps: all.clone(),
+                            heaps: included.clone(),
                             before,
                         })
                     },
@@ -750,6 +799,8 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
             Decided::Own => None,
         };
         let mut local: HashMap<usize, OwnPath> = HashMap::new();
+        let mut host_heaps: HashMap<usize, OwnPath> = HashMap::new();
+        let dxgi_shared = shared_system_memory(&reports.adapters, vulkan.memory.luid);
         place_kinds(
             &mut executor,
             &vulkan.kinds,
@@ -761,17 +812,28 @@ pub fn build(revision: Revision, reports: &Reports) -> DeviceTopology {
                         if !is_window(kind) =>
                     {
                         vec![*local.entry(index).or_insert_with(|| {
-                            let granted = match heaps.heaps.get(index).and_then(|heap| heap.budget) {
-                                Some(budget) if budget < bytes => {
-                                    Reported::new(budget, ReportedBy::VulkanHeapBudget)
-                                }
-                                _ => Reported::new(bytes, ReportedBy::VulkanHeap),
-                            };
                             executor.granted(
                                 own.expect("a device-local heap is its own memory").0,
                                 Grant {
-                                    bytes: granted,
+                                    bytes: Reported::new(bytes, ReportedBy::VulkanHeap),
                                     kind: GrantKind::DeviceUnopened,
+                                },
+                                Some(GrantSource::VulkanHeaps {
+                                    uuid: vulkan.uuid,
+                                    heaps: vec![index],
+                                    before: 0,
+                                }),
+                            )
+                        })]
+                    }
+                    (None, KindMemory::Heap { index, device_local: false, bytes }) => {
+                        let cap = dxgi_shared.map_or(bytes, |shared| bytes.min(shared));
+                        vec![*host_heaps.entry(index).or_insert_with(|| {
+                            executor.granted(
+                                host_ram,
+                                Grant {
+                                    bytes: Reported::new(cap, ReportedBy::VulkanHeap),
+                                    kind: GrantKind::DiscreteHostAperture,
                                 },
                                 Some(GrantSource::VulkanHeaps {
                                     uuid: vulkan.uuid,
@@ -1019,14 +1081,26 @@ fn dedicated(adapters: &[AdapterReport], luid: Option<[u8; 8]>) -> Option<u64> {
         .filter(|bytes| *bytes > 0)
 }
 
-/// WDDM's per-process local video memory budget for the adapter of `luid`,
-/// when DXGI reported a positive budget.
-fn local_budget(adapters: &[AdapterReport], luid: Option<[u8; 8]>) -> Option<u64> {
+/// The shared system memory WDDM permits the adapter of `luid` to map
+/// (`DXGI_ADAPTER_DESC1::SharedSystemMemory`), when non-zero.
+fn shared_system_memory(adapters: &[AdapterReport], luid: Option<[u8; 8]>) -> Option<u64> {
     let luid = luid?;
     adapters
         .iter()
         .find(|adapter| adapter.luid == luid)
-        .and_then(|adapter| adapter.local_budget)
+        .map(|adapter| adapter.shared)
+        .filter(|bytes| *bytes > 0)
+}
+
+/// The BIOS-carved VRAM (`mem_info_vram_total`) reported by the Linux DRM
+/// driver for `uuid`, when non-zero.
+fn drm_vram_total(reports: &Reports, uuid: [u8; 16]) -> Option<u64> {
+    reports
+        .vulkan
+        .iter()
+        .filter(|vulkan| vulkan.uuid == uuid)
+        .find_map(|vulkan| vulkan.memory.drm)
+        .map(|drm| drm.vram_total)
         .filter(|bytes| *bytes > 0)
 }
 
@@ -1055,8 +1129,8 @@ mod tests {
                 heaps: vec![VulkanHeap {
                     bytes: WINDOW_BYTES,
                     device_local: true,
-                    budget: None,
                 }],
+                drm: None,
             },
             kinds: vec![KindReport {
                 id: 0,
@@ -1120,14 +1194,13 @@ mod tests {
                     VulkanHeap {
                         bytes: vram_bytes,
                         device_local: true,
-                        budget: None,
                     },
                     VulkanHeap {
                         bytes: WINDOW_BYTES,
                         device_local: true,
-                        budget: None,
                     },
                 ],
+                drm: None,
             },
             kinds: vec![
                 KindReport {

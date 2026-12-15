@@ -662,7 +662,7 @@ fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
     let copies = crate::experts::copies::Copies::with_transport(
         seismic::Transfer::new(&device).unwrap(),
         steps.events().clone(),
-        transport.clone(),
+        Arc::downgrade(&transport),
     );
     let copier = (placer == Placer::Tier && promotes).then(|| super::Copier { copies: copies.clone() });
     let tier_tensors = host
@@ -771,6 +771,7 @@ fn lending_windowed_passes_with_stacks_and_transport_and_mirror(
                 stack: index % stacks,
                 next_visit: (index + stacks < layers).then_some(index + stacks),
                 draft: false,
+                direct_tier: false,
                 experts: EXPERTS,
                 layer_window,
                 map: layer.0.clone(),
@@ -976,7 +977,7 @@ pub(super) fn begin_as(shared: &Arc<Shared>, launches: &[(StepRoute, LaunchWork)
     let (first, rest) = launches.split_first().expect("a group of steps");
     let mut chain = crate::programs::Chain::one(*first);
     rest.iter().for_each(|&launch| chain.push(launch));
-    let steps = shared.begin(chain, |&(route, _)| route, |&(_, work)| work, || Ok(scratch)).map_err(|(error, _)| error)?.0;
+    let steps = shared.begin(chain, |&(route, _)| route, |&(_, work)| work, || Ok(crate::experts::watcher::GroupServing::streamed(scratch))).map_err(|(error, _)| error)?.0;
     Ok(steps.into_iter().map(|(_, step)| step).collect())
 }
 

@@ -154,10 +154,12 @@ pub(super) fn binding(
         routed: routed::binding(
             branches.routed,
             &OutputForm::Residual,
+            false,
             hidden,
             |kind| lookup(routed, kind),
             |kind| scalable(routed, kind),
             activation,
+            false,
         )?,
         norm,
         scaled,

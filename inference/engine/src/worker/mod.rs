@@ -193,12 +193,10 @@ impl Served {
 }
 
 /// End this process with `code` at once, without dropping the device it
-/// held: once the programs the device compiled are stored (in the
-/// process's one store, `seismic::ProgramStore::user`), what it holds is
-/// released by the process's end, as by a kill, with no teardown of its
-/// own, which on CUDA takes longer than the kernel's.
+/// held: every durable effect (including `seismic::ProgramStore::user().settle()`)
+/// is settled before `Unloaded` is announced, so what the process still holds
+/// is released by the OS on exit with no userspace device teardown.
 pub(crate) fn end_at_once(code: i32) -> ! {
-    seismic::ProgramStore::user().settle();
     magnitude_service_utils::process::end(code)
 }
 
@@ -228,8 +226,11 @@ fn prepare_only(
             ))
         })
         .and_then(|package| {
-            let catalog =
-                seismic::Devices::discover(&[]).map_err(|error| internal(error.to_string()))?;
+            let catalog = seismic::Devices::discover_with_limits(
+                &[],
+                manifest.memory_limits.clone(),
+            )
+            .map_err(|error| internal(error.to_string()))?;
             crate::execution::search(
                 Rc::new(catalog),
                 &manifest,
@@ -319,7 +320,7 @@ struct ExecutionReady {
     split_percents: Vec<u8>,
     interconnect: Option<seismic::InterconnectKind>,
     single_gpu_reason: Option<String>,
-    sharded: bool,
+    supports_vision: bool,
     backend: seismic::BackendName,
     census: AllocationCensus,
 }
@@ -350,14 +351,14 @@ fn build_single_execution_owner(
 ) -> Result<(Box<dyn Driven<Stopped = UnloadCause>>, ExecutionReady), LoadError> {
     let prepared_method = domain.execution_method();
     let model = manifest.model.capped_to_execution_method(prepared_method);
-    let defer_prefill_priming = domain
-        .parks_drafter_for_prefill()
-        .then_some(domain.execution_limits().max_launch_rows);
+    let max_entry_rows = Some(domain.execution_limits().max_launch_rows);
+    let defer_prefill_priming = domain.parks_drafter_for_prefill();
     let method = model
         .factory_for_domain(
             &manifest.package.identity.to_string(),
             domain.fronts(),
             prepared_method.draft_rows(),
+            max_entry_rows,
             defer_prefill_priming,
         )
         .map_err(internal)?;
@@ -390,7 +391,7 @@ fn build_single_execution_owner(
         split_percents: Vec::new(),
         interconnect,
         single_gpu_reason,
-        sharded: false,
+        supports_vision: true,
         backend,
         census,
     };
@@ -461,12 +462,14 @@ fn load_mesh_worker(
             // Defer prefill priming in chunks bounded by rank 0's prepared
             // drafter row limit so `DrafterState` and rank 0's `head_seq` stay
             // locked in step across arbitrary prompt lengths.
-            let defer_prefill_priming = sharded.drafter_max_entry_rows();
+            let max_entry_rows = sharded.drafter_max_entry_rows();
+            let defer_prefill_priming = max_entry_rows.is_some();
             let method = model
                 .factory_for_domain(
                     &manifest.package.identity.to_string(),
                     false,
                     prepared_method.draft_rows(),
+                    max_entry_rows,
                     defer_prefill_priming,
                 )
                 .map_err(internal)?;
@@ -511,6 +514,7 @@ fn load_mesh_worker(
                 },
             };
             let split_percents = crate::planning::split_percents(&loaded.placement);
+            let supports_vision = sharded.supports_vision();
             let ready = ExecutionReady {
                 model,
                 service: service.clone(),
@@ -520,7 +524,7 @@ fn load_mesh_worker(
                 split_percents,
                 interconnect: loaded.interconnect,
                 single_gpu_reason: None,
-                sharded: true,
+                supports_vision,
                 backend: loaded.backend,
                 census,
             };
@@ -531,7 +535,8 @@ fn load_mesh_worker(
                 Arc::new(wakes) as Arc<dyn Wakes>,
                 state_bytes,
                 retention_entries,
-            );
+            )
+            .with_pricings(loaded.sharded_pricings);
             Ok(Some((
                 Box::new(owner) as Box<dyn Driven<Stopped = UnloadCause>>,
                 ready,
@@ -585,7 +590,8 @@ fn load(
         Stopped,
     > {
         let catalog = Rc::new(
-            seismic::Devices::discover(&[]).map_err(|error| internal(error.to_string()))?,
+            seismic::Devices::discover_with_limits(&[], manifest.memory_limits.clone())
+                .map_err(|error| internal(error.to_string()))?,
         );
         let selected_single = match &manifest.device_selection {
             crate::options::DeviceSelection::Single(_) => None,
@@ -704,7 +710,7 @@ fn load(
         }
     };
     let modalities = InputModalities {
-        image: chat.modalities.image && !execution_ready.sharded,
+        image: chat.modalities.image && execution_ready.supports_vision,
     };
     let ready = ReadyInfo {
         package: manifest_identity,

@@ -1,6 +1,7 @@
 //! The engine worker process (integration spec §8.1, §10): the service executable's
-//! `inference-worker` role runs the engine's worker over its standard streams. The service owns
-//! the spawn, the framed transport, crash handling and the proof that the process has retired.
+//! `inference-worker` role runs the engine's worker over stdin and a dedicated inherited IPC
+//! write pipe (with stdout redirected to diagnostics). The service owns the spawn, the framed
+//! transport, crash handling and the proof that the process has retired.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use magnitude_engine::error::{LoadError, UnloadCause};
 use magnitude_engine::options::ExecutionManifest;
 use magnitude_engine::worker::protocol::LoadProgress;
-use magnitude_engine::worker::transport::{FramedTransport, stdio_worker_transport};
+use magnitude_engine::worker::transport::{FramedTransport, inherited_worker_transport};
 use magnitude_engine::LoadAttempt;
 use magnitude_engine::worker::{
     EngineClient, WorkerConnection, WorkerEnd, WorkerExit, WorkerProcess, WorkerReport, connect_worker,
@@ -46,11 +47,21 @@ pub fn worker_exit_code(exit: &WorkerExit) -> i32 {
 }
 
 /// The `inference-worker` process entry, on `threads`: its share of the machine, set before
-/// anything of the engine sizes a pool. Serve one load over standard streams until shutdown,
-/// host loss or unload, then end the process, which releases what the load holds.
+/// anything of the engine sizes a pool. Serve one load over stdin and its dedicated inherited
+/// IPC write pipe until shutdown, host loss or unload, then end the process, which releases what
+/// the load holds.
 pub fn run_inference_worker(threads: std::num::NonZeroUsize) -> ! {
     seismic::threads::set_share(threads);
-    let served = serve_worker(stdio_worker_transport());
+    let transport = match inherited_worker_transport() {
+        Ok(transport) => transport,
+        Err(error) => {
+            eprintln!("inference worker failed to open dedicated IPC transport: {error}");
+            std::process::exit(worker_exit_code(&WorkerExit::TransportFailed(
+                error.to_string(),
+            )));
+        }
+    };
+    let served = serve_worker(transport);
     let code = worker_exit_code(&served.exit);
     if code != 0 {
         eprintln!("inference worker ended: {:?}", served.exit);
@@ -84,6 +95,8 @@ enum ProcessState {
         process: BlockingProcess,
         /// Dropping it with the owner releases the device.
         device: DeviceHold,
+        /// Whether a kill signal has already been sent to `process`.
+        killed: bool,
     },
     /// Its one retirer ([`EngineWorker::retire`]) holds the process and its device while it
     /// stops it, outside this state's lock, so nothing that reads or ends the worker waits on a
@@ -129,7 +142,7 @@ pub struct EngineWorker {
 
 /// The host end of an inference worker process's transport.
 pub type HostEnd = FramedTransport<
-    std::io::BufReader<crate::worker_process::BlockingStdout>,
+    std::io::BufReader<crate::worker_process::BlockingIpcRead>,
     crate::worker_process::BlockingStdin,
     magnitude_engine::worker::protocol::WorkerMessage,
     magnitude_engine::worker::protocol::HostMessage,
@@ -156,7 +169,7 @@ impl EngineWorker {
         let BlockingChild {
             process,
             stdin,
-            stdout,
+            ipc_read,
             stderr,
         } = launcher.spawn_blocking_io(command)?;
         let pid = process_id(&process);
@@ -165,6 +178,7 @@ impl EngineWorker {
             process: Mutex::new(Some(ProcessState::Owned {
                 process,
                 device,
+                killed: false,
             })),
             client: OnceLock::new(),
             diagnostics: Arc::new(Mutex::new(DiagnosticTail::default())),
@@ -175,7 +189,7 @@ impl EngineWorker {
         }
         Ok(SpawnedWorker {
             worker,
-            transport: FramedTransport::new(std::io::BufReader::new(stdout), stdin),
+            transport: FramedTransport::new(std::io::BufReader::new(ipc_read), stdin),
         })
     }
 
@@ -221,7 +235,7 @@ impl EngineWorker {
     /// blocks this retirer alone. An error puts the exact owner back. Only proof of retirement
     /// replaces it.
     fn retire(&self) -> std::io::Result<ExitStatus> {
-        let (pid, mut process, device) = {
+        let (pid, mut process, device, killed) = {
             let mut state = self.process.lock().expect("worker process lock");
             let state = state.as_mut().expect(STANDS);
             let pid = match &*state {
@@ -229,10 +243,15 @@ impl EngineWorker {
                 ProcessState::Retiring { .. } => unreachable!("{ONE_RETIRER}"),
                 ProcessState::Owned { process, .. } => process_id(process),
             };
-            let ProcessState::Owned { process, device } = std::mem::replace(state, ProcessState::Retiring { pid }) else {
+            let ProcessState::Owned {
+                process,
+                device,
+                killed,
+            } = std::mem::replace(state, ProcessState::Retiring { pid })
+            else {
                 unreachable!("the state was read as owned under the same lock")
             };
-            (pid, process, device)
+            (pid, process, device, killed)
         };
         let stopped = stop(&mut process);
         let mut state = self.process.lock().expect("worker process lock");
@@ -246,7 +265,11 @@ impl EngineWorker {
                 Ok(status)
             }
             Err(error) => {
-                *state = ProcessState::Owned { process, device };
+                *state = ProcessState::Owned {
+                    process,
+                    device,
+                    killed,
+                };
                 Err(error)
             }
         }
@@ -332,7 +355,7 @@ impl JobWorker {
         let BlockingChild {
             process,
             stdin,
-            stdout,
+            ipc_read,
             stderr,
         } = launcher.spawn_blocking_io(command)?;
         let pid = process_id(&process);
@@ -345,7 +368,7 @@ impl JobWorker {
             worker.retire(false).map_err(|(_, error)| error)?;
             return Err(error.into());
         }
-        let transport = FramedTransport::new(std::io::BufReader::new(stdout), stdin);
+        let transport = FramedTransport::new(std::io::BufReader::new(ipc_read), stdin);
         Ok((worker, transport))
     }
 
@@ -421,7 +444,9 @@ impl ResidencyWorker for EngineWorker {
         let state = state.as_mut().expect(STANDS);
         match &mut *state {
             ProcessState::Retired(_) | ProcessState::Retiring { .. } => Ok(()),
-            ProcessState::Owned { process, .. } => {
+            ProcessState::Owned {
+                process, killed, ..
+            } => {
                 let pid = process_id(process);
                 match observe_exit(process)? {
                     Some(status) => {
@@ -429,7 +454,11 @@ impl ResidencyWorker for EngineWorker {
                         *state = ProcessState::Retired(status);
                         Ok(())
                     }
-                    None => start_kill(process),
+                    None => {
+                        start_kill(process)?;
+                        *killed = true;
+                        Ok(())
+                    }
                 }
             }
         }
@@ -450,9 +479,17 @@ impl ResidencyWorker for EngineWorker {
 
     /// The worker's `Unloaded` answer arrived. A connection that merely closed is no answer: a
     /// process still running behind it is killed at the deadline. A worker that never became
-    /// ready has no session to answer, and is killed by its shutdown.
+    /// ready has no session to answer; it reports `false` until its kill has been sent (via
+    /// [`Self::shutdown`] or [`Self::terminate`]) so `release_worker_process` still triggers
+    /// shutdown for unready workers rather than skipping it.
     fn answered_shutdown(&self) -> bool {
-        self.client.get().is_none_or(|client| client.unloaded())
+        match self.client.get() {
+            Some(client) => client.unloaded(),
+            None => match self.process.lock().expect("worker process lock").as_ref().expect(STANDS) {
+                ProcessState::Owned { killed, .. } => *killed,
+                ProcessState::Retiring { .. } | ProcessState::Retired(_) => true,
+            },
+        }
     }
 }
 
@@ -466,7 +503,9 @@ impl Drop for EngineWorker {
         // The dropped worker's state is read no more: what it held moves to its reaper.
         let state = self.process.get_mut().expect("worker process lock").take().expect(STANDS);
         let (process, device) = match state {
-            ProcessState::Owned { process, device } => (process, device),
+            ProcessState::Owned {
+                process, device, ..
+            } => (process, device),
             ProcessState::Retired(_) => return,
             ProcessState::Retiring { .. } => unreachable!("{ONE_RETIRER}"),
         };
@@ -542,7 +581,7 @@ fn drain_diagnostics(
             let text = String::from_utf8_lossy(line);
             let text = text.trim_end();
             if !text.is_empty() {
-                tracing::warn!(worker.pid = pid, message = %text, "inference worker");
+                relay_worker_line(pid, text);
             }
         };
         loop {
@@ -558,6 +597,39 @@ fn drain_diagnostics(
         lines.finish(log);
     })
     .map(drop)
+}
+
+/// Log one line of a worker's standard error at the level the worker wrote it at, so the
+/// service's log filter (`RUST_LOG`) applies to the worker's events as to its own. A line that
+/// names no level (a panic's message, a native library's output) is logged as a warning.
+fn relay_worker_line(pid: u32, text: &str) {
+    use tracing::Level;
+    match worker_line_level(text) {
+        Some(Level::ERROR) => tracing::error!(worker.pid = pid, message = %text, "inference worker"),
+        Some(Level::INFO) => tracing::info!(worker.pid = pid, message = %text, "inference worker"),
+        Some(Level::DEBUG) => tracing::debug!(worker.pid = pid, message = %text, "inference worker"),
+        Some(Level::TRACE) => tracing::trace!(worker.pid = pid, message = %text, "inference worker"),
+        Some(Level::WARN) | None => tracing::warn!(worker.pid = pid, message = %text, "inference worker"),
+    }
+}
+
+/// The level of a line the worker's subscriber wrote ([`crate::telemetry::init_worker`]): its
+/// formatter opens every event with the event's UTC time, then its level. `None` for any other
+/// line.
+fn worker_line_level(line: &str) -> Option<tracing::Level> {
+    let mut words = line.split_whitespace();
+    let time = words.next()?;
+    if !(time.contains('T') && time.ends_with('Z')) {
+        return None;
+    }
+    match words.next()? {
+        "ERROR" => Some(tracing::Level::ERROR),
+        "WARN" => Some(tracing::Level::WARN),
+        "INFO" => Some(tracing::Level::INFO),
+        "DEBUG" => Some(tracing::Level::DEBUG),
+        "TRACE" => Some(tracing::Level::TRACE),
+        _ => None,
+    }
 }
 
 /// The longest diagnostic line logged as one record; longer output is logged in pieces.
@@ -689,6 +761,19 @@ mod tests {
     }
 
     #[test]
+    fn worker_lines_keep_the_level_the_worker_wrote() {
+        use tracing::Level;
+        let line = "2026-12-08T20:30:34.483883Z  INFO magnitude_scheduler::owner: memory released micros=7121";
+        assert_eq!(worker_line_level(line), Some(Level::INFO));
+        assert_eq!(worker_line_level("2026-12-08T20:30:34.483883Z ERROR magnitude_engine: lost"), Some(Level::ERROR));
+        assert_eq!(worker_line_level("2026-12-08T20:30:34.483883Z  WARN seismic_vulkan: refused"), Some(Level::WARN));
+        // A panic's message and other output that is not the subscriber's carry no level.
+        assert_eq!(worker_line_level("thread 'seismic-read-0' panicked at seismic/io/src/waited.rs:27:9:"), None);
+        assert_eq!(worker_line_level("glslang INFO compiling shader"), None);
+        assert_eq!(worker_line_level("2026-12-08T20:30:34.483883Z"), None);
+    }
+
+    #[test]
     fn memory_pressure_unload_has_its_own_exit_code() {
         assert_eq!(worker_exit_code(&WorkerExit::Shutdown), 0);
         assert_ne!(
@@ -710,16 +795,20 @@ mod tests {
             process: Mutex::new(Some(ProcessState::Owned {
                 process,
                 device: DeviceHold::Share(Arc::new(device.try_share().unwrap())),
+                killed: false,
             })),
             client: OnceLock::new(),
             diagnostics: Arc::new(Mutex::new(DiagnosticTail::default())),
         };
         assert_eq!(worker.pid(), Some(pid));
         assert!(worker.try_wait().unwrap().is_none());
+        // An unready worker has not answered shutdown until its shutdown sends the kill.
+        assert!(!worker.answered_shutdown());
         // The device is shared while the worker runs and released once it is proven retired.
         assert!(device.try_job().is_none());
         // An unready worker's shutdown sends the kill; its retirement is shown once reaped.
         worker.shutdown();
+        assert!(worker.answered_shutdown());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let status = loop {
             if let Some(status) = worker.try_wait().unwrap() {

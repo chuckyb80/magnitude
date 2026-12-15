@@ -1193,3 +1193,90 @@ fn deferred_lock_preserves_owed_records_until_publish_lock_drops() {
         );
     }
 }
+
+/// On an unmapped unified bank (`Placer::Bank` with `Group::tier == None`, as
+/// on 3-heap Windows Radeon 780M where `bank_stores` lives in `DeviceOnly`),
+/// `Cover` stays inactive, `Join::Landed` joins directory slots without
+/// `tier_views`, and `Evicting::Landed` shrinks cleanly without touching `tier`.
+#[test]
+fn unmapped_bank_handles_join_cover_and_shrink_without_tier_views() {
+    let harness = lending("unmapped-bank", EXPERTS, u64::from(TIER), 2, STAGING, DECODE, TIER, Placer::Bank, false);
+    let shared = harness.watcher.shared().clone();
+    {
+        let mut state_guard = residency::lock(&harness.watcher.state);
+        let state = &mut *state_guard;
+        for group in &mut state.core.groups {
+            group.tier = None;
+        }
+        assert!(!state.core.has_tier());
+        assert!(!state.prefetch.covering(&state.core));
+        state.prefetch.cover(&mut state.core, &state.shared, true, |_| false);
+        assert!(!state.prefetch.covering(&state.core));
+    }
+
+    // Grow directory records via Join::Landed with empty views (as Stores::records is skipped).
+    shared.join(super::Join::Landed {
+        records: vec![vec![TIER, TIER + 1]],
+        views: Vec::new(),
+        ready_at: 0,
+    });
+    shared.joins.wait_taken();
+
+    // Evicting::Landed shrinks without forming TierTensor views.
+    let candidates = Candidates::one(2, vec![2]);
+    let evicted = shared
+        .shrink(Evicting::Landed, candidates, None)
+        .expect("unmapped bank shrink succeeds")
+        .expect("eviction completes immediately");
+    assert_eq!(evicted.slots, 2);
+}
+
+/// Regression test (#421): `Shared::wake_residency()` must notify `events`
+/// without closing `ResizeHandoff`, so subsequent `shrink_outcome` asks succeed
+/// cleanly; and `Shared::stop_serving()` (closing `ResizeHandoff` without
+/// setting `life.ended()`) must make `ask_locked` return `Err` instead of
+/// hanging forever on `Resize::Closed`.
+#[test]
+fn wake_residency_keeps_resize_handoff_open_and_stop_serving_fails_fast() {
+    let harness = lending("wake-residency-and-close", EXPERTS, 4, 1, 3, DECODE, 7, Placer::Tier, true);
+    harness.promoted(0, &[0, 1, 2, 3]);
+    let shared = Arc::clone(harness.watcher.shared());
+
+    let seen_before = shared.events().seen();
+    shared.wake_residency();
+    assert!(
+        shared.events().seen() > seen_before,
+        "wake_residency must advance the load's events counter to wake expert-residency"
+    );
+
+    // A shrink ask after `wake_residency()` must succeed without deadlocking.
+    let shrink_shared = shared.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let res = shrink_shared.shrink_outcome(Evicting::Bank, Candidates::one(2, vec![2]), None);
+        let _ = tx.send(res.map(|o| o.into_evicted().map(|e| e.slots)));
+    });
+    let slots = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("shrink_outcome must not deadlock after wake_residency()")
+        .expect("shrink_outcome succeeds")
+        .expect("shrink evicts to 2 slots");
+    handle.join().expect("shrink thread joined");
+    assert_eq!(slots, 2);
+
+    // `stop_serving()` closes `ResizeHandoff` without setting `life.ended()`.
+    // A subsequent resize ask must fail fast with `Err` instead of blocking.
+    shared.stop_serving();
+    assert_eq!(shared.life.ended(), None);
+    let closed_shared = shared.clone();
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let handle2 = std::thread::spawn(move || {
+        let res = closed_shared.shrink_outcome(Evicting::Bank, Candidates::one(1, vec![1]), None);
+        let _ = tx2.send(res.is_err());
+    });
+    let errored = rx2
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("shrink_outcome must fail fast on Resize::Closed after stop_serving()");
+    handle2.join().expect("closed shrink thread joined");
+    assert!(errored, "shrink_outcome on closed ResizeHandoff must return Err");
+}

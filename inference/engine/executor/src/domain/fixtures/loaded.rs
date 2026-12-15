@@ -143,6 +143,7 @@ pub(crate) fn drafted_with_vision(
         merger: VisionMerger {
             norm: Some(layer_norm("post", 128)),
             reduction: CellReduction::Concatenate,
+            padding: Default::default(),
             standardize: None,
             projection_norm: None,
             stages: vec![
@@ -159,6 +160,7 @@ pub(crate) fn drafted_with_vision(
             ],
             feed_forward: None,
             output_norm: None,
+            framing: None,
         },
     };
     let mut named = std::collections::HashSet::new();
@@ -1013,7 +1015,10 @@ fn bind_domain(
     // tier of a capped bank backs its load-time slots in.
     let load = execution.load();
     let demand = match load.expert_bank() {
-        Some(bank) => load.clone().with_load_slots(bank.slots, bank.host_slots).unwrap().target_weight_demand(),
+        Some(bank) => {
+            let slots = if bank.whole() { bank.slots } else { bank.floor() };
+            load.clone().with_load_slots(slots, 0).unwrap().target_weight_demand()
+        }
         None => load.target_weight_demand(),
     }
     .unwrap();
@@ -1089,7 +1094,7 @@ fn bind_domain(
         crate::ComponentLoader::vision(store, definition.clone(), package.clone())
             .unwrap_or_else(|error| panic!("{backend:?}: {error}"))
     });
-    let (domain, bindings) = ExecutorDomain::new(
+    let (mut domain, bindings) = ExecutorDomain::new(
         execution,
         definition.clone(),
         reader,
@@ -1105,6 +1110,10 @@ fn bind_domain(
         request_slot,
     )
     .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
+    domain.seal_load(crate::LoadComplete::sealed());
+    domain
+        .settle_bank_after_startup()
+        .unwrap_or_else(|error| panic!("{backend:?}: {error}"));
     domain
         .begin_host_backing()
         .unwrap_or_else(|error| panic!("{backend:?}: {error}"));

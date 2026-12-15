@@ -302,6 +302,7 @@ impl DecodeReactor {
         let worker_shared = Arc::clone(&shared);
         let worker_gates = gates.clone();
         let worker = match seismic::threads::spawn("decode-dma-reactor", move || {
+            seismic_io::waited_on();
             reactor_loop(worker_shared, worker_gates);
         }) {
             Ok(worker) => worker,
@@ -312,9 +313,21 @@ impl DecodeReactor {
             }
         };
         {
-            let probe_shared = Arc::clone(&shared);
+            // Hold a `Weak<ReactorShared>` so `ExpertTransport::decode_reactor_probe`
+            // never forms a strong `ReactorShared <-> ExpertTransport` cycle by
+            // construction, even before `DecodeReactor::drop` clears the probe.
+            let probe_shared = Arc::downgrade(&shared);
             let probe_completed = gates.completed_gen.clone();
             shared.transport.install_decode_reactor_probe(Arc::new(move || {
+                let Some(probe_shared) = probe_shared.upgrade() else {
+                    return crate::experts::transport::DecodeReactorProgress {
+                        submitted: 0,
+                        settled: 0,
+                        completed: probe_completed.current().unwrap_or(0),
+                        cursor: 0,
+                        phase: 0,
+                    };
+                };
                 let submitted = probe_shared.ring.submitted(Ordering::Acquire);
                 let settled = probe_shared
                     .state
@@ -367,25 +380,26 @@ impl DecodeReactor {
         rows: u64,
         mask_hits_back: bool,
         direct_tier: bool,
+        layer_resolved: bool,
     ) -> Result<UnifiedDecodeFlight, String> {
         let stage_base = self.shared.transport.stage_base(group)?;
         if self.shared.closed.load(Ordering::Acquire) {
             return Err("decode reactor closed after terminal fault".to_string());
         }
         // On device-addressable backends (CUDA, `land_gate_dev_addr != 0`),
-        // never queue a new host-gated layer graph with concurrent pre-wait
-        // DAG forks while the previous submitted layer still has an unresolved
-        // `WAIT_VALUE_32` gate on `compute_stream`. Waiting for the previous
-        // flight's final gate (`file_gate` for SplitWave, `land_gate` for
-        // SingleWave) guarantees at most one parked host-gated graph on the
-        // compute stream at a time (making CUDA Hyper-Q auxiliary-queue
-        // deadlock against `dma.transfer` mathematically impossible), while
-        // still launching layer `L+1` while layer `L`'s `DecodeBack` executes
-        // on the GPU (zero inter-layer GPU bubble).
+        // never queue a new layer graph while the previous submitted layer may
+        // still have a host-gated `WAIT_VALUE_32` parked on `dma.transfer` on
+        // `compute_stream` (`prev_needs_pace == true`, i.e. `!direct_tier` CE
+        // DMA or `!layer_resolved` where file misses can occur). When the prior
+        // flight is guaranteed self-gated (`direct_tier && layer_resolved` ->
+        // `!prev_needs_pace`), it never invokes `dma.transfer` and cannot
+        // Hyper-Q deadlock, so layers pipeline freely into the CUDA pushbuffer
+        // without per-layer CPU-GPU synchronization stalls.
+        let needs_pace = !direct_tier || !layer_resolved;
         if self.gates.land_gate_dev_addr != 0 {
-            let (prev_submitted, prev_mask_hits) =
-                self.shared.ring.submitted_with_mask_hits(Ordering::Acquire);
-            if prev_submitted > 0 {
+            let (prev_submitted, prev_mask_hits, prev_needs_pace) =
+                self.shared.ring.submitted_with_flags(Ordering::Acquire);
+            if prev_submitted > 0 && prev_needs_pace {
                 let prev_done = self
                     .gates
                     .completed_gen
@@ -451,7 +465,7 @@ impl DecodeReactor {
                                     let _ = self
                                         .shared
                                         .cv
-                                        .wait_timeout(guard, Duration::from_micros(500))
+                                        .wait_timeout(guard, self.shared.poll_quantum())
                                         .expect("decode reactor state");
                                 }
                             }
@@ -552,7 +566,7 @@ impl DecodeReactor {
                             let _ = self
                                 .shared
                                 .cv
-                                .wait_timeout(guard, Duration::from_micros(500))
+                                .wait_timeout(guard, self.shared.poll_quantum())
                                 .expect("decode reactor state");
                         }
                     }
@@ -570,7 +584,9 @@ impl DecodeReactor {
             .transport
             .mark_unified_decode_sequence(layer, sequence)?;
 
-        self.shared.ring.publish_slot(slot, gen, direct_tier, mask_hits_back);
+        self.shared
+            .ring
+            .publish_slot(slot, gen, direct_tier, mask_hits_back, needs_pace);
         ready_words.store_u64(READY_RING_READY_GEN as usize, 0);
         ready_words.store_u64(READY_RING_GEN as usize, gen);
         ready_words.store(READY_RING_LAYER as usize, layer as i32);
@@ -1508,7 +1524,7 @@ mod tests {
 
         // Reserve gen 1, then cancel it (simulating bind/attach/flush failure).
         let (gen1, slot1) = reactor.shared.ring.allocate_generation();
-        reactor.shared.ring.publish_slot(slot1, gen1, false, false);
+        reactor.shared.ring.publish_slot(slot1, gen1, false, false, true);
         reactor.cancel_flight(gen1);
         assert_eq!(reactor.shared.ring.prev_gen_in_slot(0), 0);
         assert_eq!(reactor.shared.ring.submitted(Ordering::Acquire), 0);
@@ -1620,7 +1636,7 @@ mod tests {
         );
 
         // `stage_base(0)` fails before allocating a generation.
-        assert!(reactor.prepare_flight(0, 0, 1, 1, false, false).is_err());
+        assert!(reactor.prepare_flight(0, 0, 1, 1, false, false, false).is_err());
         assert_eq!(reactor.shared.ring.next_gen_peek(), 1);
         assert_eq!(reactor.shared.ring.prev_gen_in_slot(0), 0);
         assert_eq!(reactor.shared.ring.submitted(Ordering::Acquire), 0);
@@ -1861,7 +1877,7 @@ mod tests {
             "late commit_flight after terminal fault must signal file_gate through gen3"
         );
         assert!(
-            reactor.prepare_flight(0, 0, 1, 1, false, false).is_err(),
+            reactor.prepare_flight(0, 0, 1, 1, false, false, false).is_err(),
             "faulted reactor must reject new flights"
         );
     }
@@ -2721,16 +2737,39 @@ mod tests {
         };
 
         // Explicit `direct_tier = false` is preserved even when `!mask_hits_back`.
-        let f1 = reactor.prepare_flight(0, 0, 1, 1, false, false).unwrap();
+        let f1 = reactor.prepare_flight(0, 0, 1, 1, false, false, false).unwrap();
         assert_eq!(f1.gen, 1);
         assert!(!reactor.shared.ring.slot_direct_tier(0));
         reactor.cancel_flight(f1.gen);
 
         // Explicit `direct_tier = true` is preserved even when `mask_hits_back = true`.
-        let f2 = reactor.prepare_flight(0, 0, 2, 1, true, true).unwrap();
+        let f2 = reactor.prepare_flight(0, 0, 2, 1, true, true, true).unwrap();
         assert_eq!(f2.gen, 2);
         assert!(reactor.shared.ring.slot_direct_tier(1));
         reactor.cancel_flight(f2.gen);
+
+        // Self-gated direct-tier resolved flights (`direct_tier = true, layer_resolved = true`)
+        // set `needs_pace = false` so the next layer pipelines without blocking on `prev_gate`,
+        // even on a device-addressable backend (`land_gate_dev_addr != 0`).
+        let mut device_gates = reactor.gates.clone();
+        device_gates.land_gate_dev_addr = 0x1000;
+        let device_reactor = DecodeReactor {
+            gates: device_gates,
+            shared: Arc::clone(&reactor.shared),
+            worker: None,
+            release_worker: None,
+        };
+        let f3 = device_reactor
+            .prepare_flight(0, 0, 3, 1, false, true, true)
+            .expect("self-gated layer 0");
+        device_reactor.commit_flight(f3.gen);
+        // Without signalling `land_gate(f3.gen)`, preparing the next layer MUST
+        // return immediately because `f3` had `needs_pace == false`.
+        let f4 = device_reactor
+            .prepare_flight(0, 0, 3, 1, false, true, true)
+            .expect("self-gated layer 1 must pipeline without blocking on prior land_gate");
+        assert_eq!(f4.gen, f3.gen + 1);
+        device_reactor.cancel_flight(f4.gen);
     }
 
     #[test]
@@ -2967,7 +3006,7 @@ mod tests {
         );
         let changes = scope.changes().clone();
         let entries = ledger.pool_block(
-            crate::memory::ledger::PoolClass::Records,
+            crate::memory::ledger::PoolClass::PRIMARY_RECORDS,
             std::num::NonZeroU64::new(granule).expect("granule"),
         );
         let pool_charges = entries.charges(&device, seismic::Contract::Shared);
@@ -3044,7 +3083,7 @@ mod tests {
             "unprepared sequence must not authorize gpu_repack"
         );
         let flight1 = reactor
-            .prepare_flight(0, 0, 10, 1, false, false)
+            .prepare_flight(0, 0, 10, 1, false, false, false)
             .expect("prepare_flight seq 10");
         assert!(
             transport.has_gpu_repack(0, 0, 10),
@@ -3057,7 +3096,7 @@ mod tests {
         );
 
         let flight2 = reactor
-            .prepare_flight(0, 0, 11, 1, false, false)
+            .prepare_flight(0, 0, 11, 1, false, false, false)
             .expect("prepare_flight seq 11");
         assert!(transport.has_gpu_repack(0, 0, 11));
         reactor.fail_flights(flight2.gen, "injected terminal fault");
@@ -3066,8 +3105,151 @@ mod tests {
             "terminal close must revoke all unified decode authorizations"
         );
         assert!(
-            reactor.prepare_flight(0, 0, 12, 1, false, false).is_err(),
+            reactor.prepare_flight(0, 0, 12, 1, false, false, false).is_err(),
             "prepare_flight after terminal close must fail"
         );
+    }
+
+    /// Regression test for BUG-T3-2: attaching `Copies` into `ExpertTransport`'s
+    /// `DecodeDmaState::shared_copies` and installing `DecodeReactor`'s probe
+    /// must stay strictly acyclic so dropping `DecodeReactor` + `ExpertTransport`
+    /// releases `Stores` and closes `PoolClass::Records(0)` cleanly, allowing a
+    /// sequential second streamed load to open `PoolClass::Records(0)` on the
+    /// same `Ledgers` scope without panicking.
+    #[test]
+    fn decode_reactor_and_attached_copies_drop_releases_records_pool_for_sequential_reload() {
+        use crate::experts::bank::Stores;
+        use crate::experts::copies::Copies;
+        use crate::experts::events::Events;
+        use crate::experts::exchange::{ExchangeTable, Pulse};
+        use crate::experts::transport::{DecodeDmaState, DecodeSourceSlot};
+        use crate::experts::Words;
+        use seismic::{Charges, Element, Tensor, Transfer};
+
+        let device = crate::test_support::open_backend(
+            &seismic::Devices::discover(&[]).expect("discover"),
+            seismic::BackendName::Cpu,
+        )
+        .expect("CPU device");
+        let regions = [seismic::SlabRegion { element: Element::bool(), row_shape: vec![64] }];
+        let layout = seismic::SlabLayout::for_regions(1, 8, &regions).expect("slab layout");
+        let granule = layout.slab_bytes.next_multiple_of(layout.slab_alignment);
+        let scope = crate::memory::ledger::Ledgers::strict();
+        let _owner = scope.changes().own();
+        let ledger = scope.ledger(
+            seismic::StoreIdentity::HostRam,
+            Arc::new(crate::memory::ledger::LoadShape { stores: Vec::new() }),
+        );
+        ledger.read(
+            ledger.sampled(Instant::now()),
+            crate::memory::supply::Reading::device(1 << 40, 1 << 40, crate::domain::fixtures::NO_LAG),
+        );
+        let changes = scope.changes().clone();
+        let charges = Charges::tally(&device);
+
+        // Two sequential load -> drop -> reload cycles on the SAME `Ledgers`
+        // scope and `PoolClass::Records(0)` slot.
+        for cycle in 0..2 {
+            let entries = ledger.pool_block(
+                crate::memory::ledger::PoolClass::Records(0),
+                std::num::NonZeroU64::new(granule).expect("granule"),
+            );
+            let pool_charges = entries.charges(&device, seismic::Contract::Shared);
+            let pool = seismic::Pool::open(&pool_charges, seismic::Contract::Shared, granule, granule)
+                .expect("open Records(0) pool");
+            let make_stores = || {
+                let slab = seismic::SlabTensor::in_pool(&charges, &pool, 1, 2, &regions).expect("slab");
+                let stores = Arc::new(Stores::new(
+                    vec![(pool.clone(), seismic::BlockSize { bytes: granule, held: granule, absent: granule })],
+                    vec![0],
+                    vec![(slab, 0, vec![64])],
+                ));
+                changes.change(|_| {
+                    stores.claim_to(0, 2).expect("claim_to");
+                });
+                stores
+            };
+            let host_stores = make_stores();
+            let bank_stores = make_stores();
+            let weak_host_stores = Arc::downgrade(&host_stores);
+            let weak_bank_stores = Arc::downgrade(&bank_stores);
+            drop(pool);
+            drop(pool_charges);
+
+            let file_table_desc = magnitude_kernels::SlotTable::file(4, 4);
+            let file_tensor =
+                Tensor::words(&charges, Element::i32(), &[file_table_desc.words()]).expect("file");
+            let file = ExchangeTable::new(
+                file_tensor,
+                file_table_desc,
+                &Pulse::of(seismic::BackendName::Cpu),
+            )
+            .expect("ExchangeTable");
+            let words_count = magnitude_kernels::constants::SOURCE_ROWS
+                * magnitude_kernels::constants::VERIFY_ROWS
+                * 4;
+            let front = Tensor::words(&charges, Element::i32(), &[words_count]).expect("front");
+            let back = Tensor::words(&charges, Element::i32(), &[words_count]).expect("back");
+            let file_src = Tensor::words(&charges, Element::i32(), &[words_count]).expect("file_src");
+            let ready_len = magnitude_kernels::constants::READY_RING_WORDS;
+            let ready = Tensor::words(&charges, Element::i32(), &[ready_len]).expect("ready");
+            let slot = DecodeSourceSlot {
+                front_sources_words: Words::new(front.clone(), words_count, 0).unwrap(),
+                front_sources: front,
+                front_sources_dev: None,
+                back_sources_words: Words::new(back.clone(), words_count, 0).unwrap(),
+                back_sources: back,
+                back_sources_dev: None,
+                file_sources_words: Words::new(file_src.clone(), words_count, 0).unwrap(),
+                file_sources: file_src,
+                file_sources_dev: None,
+                ready_slot_words: Words::new(ready.clone(), ready_len, 0).unwrap(),
+                ready_slot: ready,
+            };
+            let events = Arc::new(Events::default());
+            let decode = DecodeDmaState::new(
+                Transfer::new(&device).expect("transfer"),
+                host_stores,
+                bank_stores,
+                vec![slot],
+                vec![0],
+                vec![0],
+                &[4],
+                &[false],
+                vec![file],
+                Arc::clone(&events),
+            );
+            let transport = ExpertTransport::new(Some(decode));
+            let weak_transport = Arc::downgrade(&transport);
+            let copies = Copies::with_transport(
+                Transfer::new(&device).expect("copies transfer"),
+                events,
+                Arc::downgrade(&transport),
+            );
+            transport.attach_copies(copies);
+
+            let reactor = DecodeReactor::start(&device, Arc::clone(&transport))
+                .expect("DecodeReactor::start");
+            let weak_shared = Arc::downgrade(&reactor.shared);
+
+            drop(reactor);
+            assert!(
+                weak_shared.upgrade().is_none(),
+                "cycle {cycle}: ReactorShared must drop immediately with DecodeReactor (no probe cycle)"
+            );
+            drop(transport);
+            assert!(
+                weak_transport.upgrade().is_none(),
+                "cycle {cycle}: ExpertTransport must drop cleanly without Copies <-> ExpertTransport cycle"
+            );
+            assert!(
+                weak_bank_stores.upgrade().is_none(),
+                "cycle {cycle}: bank_stores must drop so Records(0) pool closes"
+            );
+            assert!(
+                weak_host_stores.upgrade().is_none(),
+                "cycle {cycle}: host_stores must drop so Records(0) pool closes"
+            );
+        }
     }
 }

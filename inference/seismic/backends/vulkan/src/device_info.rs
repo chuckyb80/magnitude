@@ -68,15 +68,19 @@ pub struct FormationTarget {
     pub merge_maximal_reconvergence_returns: bool,
     /// Inline helper function calls in shipped SPIR-V (`InlineExhaustive` +
     /// `EliminateDeadFunctions` + `DeadBranchElim` + `AggressiveDCE`, preceded
-    /// by `DeadBranchElim` + `MergeReturn` whenever `merge_maximal_reconvergence_returns`
-    /// or a called helper has an early return so `InlineExhaustive` can inline
-    /// it without hitting its `PrettyPrint` warning path): set on
+    /// by `DeadBranchElim` + `MergeReturn` whenever
+    /// `merge_maximal_reconvergence_returns` or a called helper has an early
+    /// return so `InlineExhaustive` can inline it without hitting its
+    /// `PrettyPrint` warning path): set globally only on
     /// `vk::DriverId::MESA_RADV` (where Mesa 23.x's `nir_inline_functions` /
     /// `nir_opt_copy_prop_vars` exhibits exponential compile time and
-    /// multi-gigabyte memory blowup on deeply nested SPIR-V call graphs) and on
-    /// `vk::DriverId::AMD_PROPRIETARY` (Windows `amdvlk64.dll` LLPC, where
-    /// non-inlined helpers around barriers and LDS cause cross-call races and
-    /// wave divergence in streaming landing kernels, Issue #355).
+    /// multi-gigabyte memory blowup on deeply nested SPIR-V call graphs).
+    /// Must stay false globally on `vk::DriverId::AMD_PROPRIETARY` (Windows
+    /// consumer Adrenalin `amdvlk64.dll` LLPC segfaults in
+    /// `vkCreateComputePipelines` on general kernels run through
+    /// `InlineExhaustive`, Issues #469/#473); individual shaders that require
+    /// call inlining across barriers and LDS opt in via
+    /// `#pragma seismic_inline_calls` (`formation::INLINE_CALLS_PRAGMA`).
     pub inline_calls: bool,
 }
 
@@ -519,14 +523,21 @@ impl Allocation {
     /// What `layout` of a device whose memory is the host's or its own gives.
     pub fn of(layout: &MemoryLayout, memory_is_host: bool) -> Self {
         let types = || layout.types.iter().enumerate().map(|(index, kind)| (index as u32, kind));
+        let kinds = crate::topology::layout_kinds(layout);
+        let is_secondary_bar =
+            |heap: usize| seismic_topology::is_secondary_window_heap(&kinds, heap);
         let mut host = types()
-            .filter(|(_, kind)| kind.mappable() && (memory_is_host || !kind.device_local))
+            .filter(|(_, kind)| {
+                kind.mappable()
+                    && !is_secondary_bar(kind.heap as usize)
+                    && (memory_is_host || !kind.device_local)
+            })
             .collect::<Vec<_>>();
         host.sort_by_key(|(_, kind)| !kind.host_cached);
         let host = host.into_iter().map(|(index, _)| index).collect::<Vec<_>>();
         let device_heaps = if memory_is_host {
             let mut heaps = (0..layout.heaps.len() as u32)
-                .filter(|&heap| types().any(|(_, kind)| kind.heap == heap))
+                .filter(|&heap| !is_secondary_bar(heap as usize) && types().any(|(_, kind)| kind.heap == heap))
                 .collect::<Vec<_>>();
             heaps.sort_by_key(|&heap| !layout.heaps[heap as usize].device_local);
             heaps
@@ -570,6 +581,22 @@ impl DeviceInfo {
         width == SubgroupWidth::Required32
     }
 
+    /// Whether the device reports `shaderFloat16`, `RoundingModeRTE` for fp16,
+    /// and `SignedZeroInfNanPreserve` for fp16, before the `float16_arithmetic`
+    /// runtime correctness probe has run.
+    pub(crate) fn queried_float16(&self) -> bool {
+        self.queried.shader_float16
+            && self.queried.shader_rounding_mode_rte_float16
+            && self.queried.shader_signed_zero_inf_nan_preserve_float16
+    }
+
+    /// The `(min, max)` hardware subgroup sizes reported by the physical device
+    /// (`VkPhysicalDeviceVulkan13Properties`).
+    #[cfg(test)]
+    pub(crate) fn queried_subgroup_size_bounds(&self) -> (u32, u32) {
+        (self.queried.min_subgroup_size, self.queried.max_subgroup_size)
+    }
+
     /// Whether the device reports `VK_KHR_cooperative_matrix` and the
     /// `f16 x f16 -> f32` 16x16x16 subgroup shape, before the
     /// `cooperative_matrix_f16` runtime correctness probe has run.
@@ -588,8 +615,7 @@ impl DeviceInfo {
     /// The target this device, of `properties`, forms in.
     pub fn formation(&self, properties: &Properties) -> FormationTarget {
         let merge_returns = self.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw();
-        let inline_calls = self.driver_id == vk::DriverId::MESA_RADV.as_raw()
-            || self.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw();
+        let inline_calls = self.driver_id == vk::DriverId::MESA_RADV.as_raw();
         let target = FormationTarget::of(properties, self.matrix_path, merge_returns, inline_calls);
         assert!(
             target.consistent(),
@@ -640,8 +666,32 @@ impl Description {
     /// floor.
     pub fn properties(&self, probed: &Probed) -> Result<Properties, String> {
         self.floor.clone()?;
-        Ok(seismic_lang::device::vulkan::describe(&self.info.queried, probed)
-            .expect("a device meeting the floor answers every property query"))
+        let properties = seismic_lang::device::vulkan::describe(&self.info.queried, probed)
+            .expect("a device meeting the floor answers every property query");
+        match &probed.logical_subgroup_ops {
+            Some(seismic_lang::device::ProbeResult::Answer(false)) => {
+                let message = format!(
+                    "logical_subgroup_ops probe failed on {} ({}, {} lanes): driver/compiler miscomputed logical subgroup operations",
+                    self.info.name,
+                    self.info.driver_info,
+                    properties.subgroup_width.get(),
+                );
+                tracing::error!("{message}");
+                return Err(message);
+            }
+            Some(seismic_lang::device::ProbeResult::Unanswerable(reason)) => {
+                let message = format!(
+                    "logical_subgroup_ops probe failed on {} ({}, {} lanes): {reason}",
+                    self.info.name,
+                    self.info.driver_info,
+                    properties.subgroup_width.get(),
+                );
+                tracing::error!("{message}");
+                return Err(message);
+            }
+            Some(seismic_lang::device::ProbeResult::Answer(true)) | None => {}
+        }
+        Ok(properties)
     }
 }
 
@@ -654,6 +704,8 @@ struct Queried {
     nv_shader_sm_count: Option<u64>,
     subgroup_width: Option<SubgroupWidth>,
     min_subgroup_size: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    max_subgroup_size: u32,
     max_compute_work_group_invocations: u32,
     max_compute_shared_memory_size: u32,
     max_compute_work_group_count: [u32; 3],
@@ -963,6 +1015,7 @@ pub(crate) fn describe(
         nv_shader_sm_count,
         subgroup_width,
         min_subgroup_size: v13.min_subgroup_size,
+        max_subgroup_size: v13.max_subgroup_size,
         max_compute_work_group_invocations: base.limits.max_compute_work_group_invocations,
         max_compute_shared_memory_size: base.limits.max_compute_shared_memory_size,
         max_compute_work_group_count: base.limits.max_compute_work_group_count,
@@ -1257,6 +1310,52 @@ mod tests {
     }
 
     #[test]
+    fn windows_3heap_igpu_excludes_secondary_bar_window_from_device_heaps_and_host() {
+        let layout = MemoryLayout {
+            heaps: vec![
+                MemoryHeap { bytes: 12_637_700_096, device_local: true },
+                MemoryHeap { bytes: 6_318_850_048, device_local: false },
+                MemoryHeap { bytes: 268_435_456, device_local: true },
+            ],
+            types: vec![
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false },
+                MemoryType { heap: 2, device_local: true, host_visible: true, host_coherent: true, host_cached: false },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true },
+            ],
+        };
+        let allocation = Allocation::of(&layout, true);
+        assert_eq!(allocation.device_heaps, vec![0, 1]);
+        assert_eq!(allocation.host, vec![3, 1]);
+        assert_eq!(allocation.staging, Some(3));
+    }
+
+    /// Issue #539: Windows 11 Ryzen 5 7530U integrated Radeon with a 256 MiB
+    /// BIOS carve-out (`heap[0]`), 7.45 GiB shared heap (`heap[1]`), and
+    /// 256 MiB BAR window (`heap[2]`) must still exclude `heap[2]` from
+    /// `device_heaps` and `host` even though `heap[0] == WINDOW_BYTES`.
+    #[test]
+    fn windows_3heap_256mb_carveout_igpu_excludes_secondary_bar_window() {
+        let layout = MemoryLayout {
+            heaps: vec![
+                MemoryHeap { bytes: 268_435_456, device_local: true },
+                MemoryHeap { bytes: 8_000_634_880, device_local: false },
+                MemoryHeap { bytes: 268_435_456, device_local: true },
+            ],
+            types: vec![
+                MemoryType { heap: 0, device_local: true, host_visible: false, host_coherent: false, host_cached: false },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: false },
+                MemoryType { heap: 2, device_local: true, host_visible: true, host_coherent: true, host_cached: false },
+                MemoryType { heap: 1, device_local: false, host_visible: true, host_coherent: true, host_cached: true },
+            ],
+        };
+        let allocation = Allocation::of(&layout, true);
+        assert_eq!(allocation.device_heaps, vec![0, 1]);
+        assert_eq!(allocation.host, vec![3, 1]);
+        assert_eq!(allocation.staging, Some(3));
+    }
+
+    #[test]
     fn radv_uses_universal_compute_queue_and_compute_only_side_queue() {
         let families = [
             vk::QueueFamilyProperties::default()
@@ -1295,6 +1394,7 @@ mod tests {
             nv_shader_sm_count: None,
             subgroup_width: Some(SubgroupWidth::Required32),
             min_subgroup_size: 32,
+            max_subgroup_size: 64,
             max_compute_work_group_invocations: 1024,
             max_compute_shared_memory_size: 65536,
             max_compute_work_group_count: [65535; 3],
@@ -1331,5 +1431,142 @@ mod tests {
         assert!(supports_vulkan_1_3(vk::make_api_version(0, 1, 3, 280)));
         assert!(supports_vulkan_1_3(vk::make_api_version(0, 1, 4, 0)));
         assert!(supports_vulkan_1_3(vk::make_api_version(0, 2, 0, 0)));
+    }
+
+    #[test]
+    fn driver_formation_flags_keep_amd_proprietary_non_inlining_and_radv_inlining() {
+        let queried = Queried {
+            device_type: DeviceType::Discrete,
+            amd_compute_units: Some(96),
+            nv_shader_sm_count: None,
+            subgroup_width: Some(SubgroupWidth::Required32),
+            min_subgroup_size: 32,
+            max_subgroup_size: 64,
+            max_compute_work_group_invocations: 1024,
+            max_compute_shared_memory_size: 65536,
+            max_compute_work_group_count: [65535; 3],
+            shader_float16: true,
+            shader_rounding_mode_rte_float16: true,
+            shader_signed_zero_inf_nan_preserve_float16: true,
+            shader_rounding_mode_rte_float32: true,
+            cooperative_matrix: true,
+            cooperative_matrix_f16_16x16x16: true,
+            integer_dot_product_4x8_mixed_signedness_accelerated: true,
+            shader_buffer_float32_atomic_add: true,
+            shader_shared_int64_atomics: true,
+            shader_denorm_preserve_float32: true,
+            shader_fma: ShaderFma::default(),
+            shader_subgroup_uniform_control_flow: true,
+            shader_maximal_reconvergence: true,
+        };
+        let properties = seismic_lang::device::vulkan::describe(&queried, &Probed::default()).unwrap();
+        let layout = discrete(1 << 30);
+        let allocation = Allocation::of(&layout, false);
+        let device_for = |driver: vk::DriverId| DeviceInfo {
+            name: "Test GPU".into(),
+            uuid: [0; 16],
+            vendor_id: AMD_VENDOR,
+            device_id: 0x744c,
+            device_type: DeviceType::Discrete,
+            driver_id: driver.as_raw(),
+            driver_name: String::new(),
+            driver_info: String::new(),
+            driver_version: 1,
+            api_version: vk::make_api_version(0, 1, 3, 0),
+            pipeline_cache_uuid: [0; 16],
+            limits: Limits {
+                max_group_count: [65535; 3],
+                max_group_size: [1024, 1024, 64],
+                max_allocation_bytes: 1 << 32,
+                max_memory_allocations: 4096,
+                timestamp_period: 1.0,
+                timestamp_valid_bits: 64,
+            },
+            queue_family: 0,
+            dedicated_compute_queue: true,
+            queue_count: 1,
+            side_family: None,
+            pipeline_statistics: false,
+            memory_priority: false,
+            matrix_path: true,
+            luid: None,
+            pci: None,
+            memory: layout.clone(),
+            allocation: allocation.clone(),
+            queried: queried.clone(),
+        };
+
+        let amd_prop = device_for(vk::DriverId::AMD_PROPRIETARY).formation(&properties);
+        assert!(amd_prop.merge_maximal_reconvergence_returns);
+        assert!(
+            !amd_prop.inline_calls,
+            "AMD_PROPRIETARY must not enable global inline_calls (Issues #469/#473)"
+        );
+        assert!(amd_prop.identity().contains("inline_calls=false"));
+
+        let radv = device_for(vk::DriverId::MESA_RADV).formation(&properties);
+        assert!(!radv.merge_maximal_reconvergence_returns);
+        assert!(radv.inline_calls, "MESA_RADV must keep global inline_calls enabled");
+        assert!(radv.identity().contains("inline_calls=true"));
+
+        let nvidia = device_for(vk::DriverId::NVIDIA_PROPRIETARY).formation(&properties);
+        assert!(!nvidia.merge_maximal_reconvergence_returns);
+        assert!(!nvidia.inline_calls);
+    }
+
+    #[test]
+    fn float16_probe_gates_formation_float16_and_matrix_in_sync() {
+        use seismic_lang::device::{ProbeResult, Probes};
+        let queried = Queried {
+            device_type: DeviceType::Integrated,
+            amd_compute_units: Some(11),
+            nv_shader_sm_count: None,
+            subgroup_width: Some(SubgroupWidth::Fixed64),
+            min_subgroup_size: 64,
+            max_subgroup_size: 64,
+            max_compute_work_group_invocations: 1024,
+            max_compute_shared_memory_size: 65536,
+            max_compute_work_group_count: [65535; 3],
+            shader_float16: true,
+            shader_rounding_mode_rte_float16: true,
+            shader_signed_zero_inf_nan_preserve_float16: true,
+            shader_rounding_mode_rte_float32: true,
+            cooperative_matrix: true,
+            cooperative_matrix_f16_16x16x16: true,
+            integer_dot_product_4x8_mixed_signedness_accelerated: true,
+            shader_buffer_float32_atomic_add: true,
+            shader_shared_int64_atomics: true,
+            shader_denorm_preserve_float32: true,
+            shader_fma: ShaderFma::default(),
+            shader_subgroup_uniform_control_flow: true,
+            shader_maximal_reconvergence: true,
+        };
+
+        // Unrun probe takes safe value: float16 = false.
+        let unprobed = seismic_lang::device::vulkan::describe(&queried, &Probed::default()).unwrap();
+        assert!(!unprobed.float16.holds());
+        assert!(!FormationTarget::of(&unprobed, true, false, true).float16);
+
+        // Failed float16_arithmetic probe disables float16 AND keeps matrix == false
+        // even if cooperative_matrix_f16 answered 1 (preserving the device.matrix == SEISMIC_HAS_MATRIX invariant).
+        let mut failed = Probed::default();
+        failed.record("float16_arithmetic", ProbeResult::Answer(0)).unwrap();
+        failed.record("cooperative_matrix_f16", ProbeResult::Answer(1)).unwrap();
+        let failed_props = seismic_lang::device::vulkan::describe(&queried, &failed).unwrap();
+        assert!(!failed_props.float16.holds());
+        assert!(!failed_props.matrix.holds());
+        let failed_target = FormationTarget::of(&failed_props, true, false, true);
+        assert!(!failed_target.float16);
+        assert!(!failed_target.matrix);
+        assert_eq!(failed_target.matrix, failed_props.matrix.holds());
+
+        // Passing float16_arithmetic probe enables float16 cleanly.
+        let mut passed = Probed::default();
+        passed.record("float16_arithmetic", ProbeResult::Answer(1)).unwrap();
+        let passed_props = seismic_lang::device::vulkan::describe(&queried, &passed).unwrap();
+        assert!(passed_props.float16.holds());
+        let passed_target = FormationTarget::of(&passed_props, true, false, true);
+        assert!(passed_target.float16);
+        assert_eq!(passed_target.subgroup_lanes, 64);
     }
 }

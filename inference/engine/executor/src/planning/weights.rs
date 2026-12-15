@@ -505,6 +505,19 @@ impl WeightPlan {
             .ok_or_else(overflow)
     }
 
+    /// Total stored weight bytes of this weight's extent on disk/artifact,
+    /// including the full routed expert stack for `Holding::Banked` weights
+    /// whose `resident_bytes` are owned by `ExpertBank` rather than `WeightPlan`.
+    pub fn stored_extent_bytes(&self) -> Result<u64, String> {
+        match self.holding {
+            Holding::Whole => representation_bytes(self.source, &self.shape),
+            Holding::Streamed(streamed) => {
+                representation_bytes(self.source, &[streamed.table_rows, self.table_width()])
+            }
+            Holding::Banked { .. } => representation_bytes(self.source, &self.descriptor.shape),
+        }
+    }
+
     /// The entries of the record table the weight's storage holds where its
     /// import entry writes it through a record port
     /// (`ModelLoadPlan::with_record_ports`): a weight imported whole binds
@@ -2373,6 +2386,28 @@ impl ModelLoadPlan {
         self.bank.as_ref()
     }
 
+    /// Whether any separate-draft routed layer streams its experts through the
+    /// expert bank (`WeightScope::DraftSublayer`), matching
+    /// [`crate::DraftProgramPlan::has_bank`].
+    pub fn draft_has_bank(&self) -> bool {
+        self.bank.as_ref().is_some_and(|bank| {
+            bank.layers()
+                .iter()
+                .any(|layer| matches!(layer.scope, WeightScope::DraftSublayer(_)))
+        })
+    }
+
+    /// Whether any embedded causal head routed layer streams its experts
+    /// through the expert bank (`WeightScope::HeadSublayer`), matching
+    /// [`crate::HeadProgramPlan::has_bank`].
+    pub fn head_has_bank(&self) -> bool {
+        self.bank.as_ref().is_some_and(|bank| {
+            bank.layers()
+                .iter()
+                .any(|layer| matches!(layer.scope, WeightScope::HeadSublayer(_)))
+        })
+    }
+
     /// The plan of the load's components other than its target, which hold
     /// no routed experts: without the expert bank.
     pub fn without_expert_bank(mut self) -> Self {
@@ -2471,11 +2506,7 @@ impl ModelLoadPlan {
         let weights = [self.target.as_slice(), self.head().unwrap_or_default(), self.vision.as_deref().unwrap_or_default()];
         for weight in weights.into_iter().flatten() {
             if record_stored_extent(&mut counted, weight.component, &weight.descriptor) {
-                let bytes = match weight.holding {
-                    Holding::Whole => representation_bytes(weight.source, &weight.shape)?,
-                    Holding::Streamed(streamed) => representation_bytes(weight.source, &[streamed.table_rows, weight.table_width()])?,
-                    Holding::Banked { .. } => representation_bytes(weight.source, &weight.descriptor.shape)?,
-                };
+                let bytes = weight.stored_extent_bytes()?;
                 stored = stored.checked_add(bytes).ok_or_else(overflow)?;
             }
         }
@@ -2802,6 +2833,30 @@ impl ModelLoadPlan {
 
     pub fn head(&self) -> Option<&[WeightPlan]> {
         self.head.as_ref().map(|head| head.weights.as_slice())
+    }
+
+    /// Whether target steps carry a per-row media mask (`LaunchControl::MediaMask`):
+    /// true iff the load has a vision component and the target uses either
+    /// media-row router selection biases (`Router::media_bias`) or blocking
+    /// n-gram media rules (`NGramMedia::Blocking`).
+    pub(crate) fn has_media_mask(&self, decoder: &magnitude_family_contracts::Decoder) -> bool {
+        if self.vision.is_none() {
+            return false;
+        }
+        decoder.blocks.iter().any(|block| {
+            block.sublayers.iter().any(|sublayer| match &sublayer.op {
+                magnitude_family_contracts::Operator::RoutedFfn(routed) => {
+                    routed.router.media_bias.is_some()
+                }
+                magnitude_family_contracts::Operator::NGramInput(ngram) => {
+                    ngram.hash.media == magnitude_family_contracts::NGramMedia::Blocking
+                }
+                magnitude_family_contracts::Operator::Parallel(branches) => branches.iter().any(
+                    |branch| matches!(&branch.op, magnitude_family_contracts::Operator::RoutedFfn(routed) if routed.router.media_bias.is_some()),
+                ),
+                _ => false,
+            })
+        })
     }
 
     pub fn vision(&self) -> Option<&[WeightPlan]> {
@@ -4023,25 +4078,32 @@ pub struct NGramRowRule {
     pub mapped: u64,
     /// Boundary tokens (NB): 1 where one cuts the lookback, else 0.
     pub boundaries: u64,
+    /// Blocking media mask (NM): 1 when vision is attached and media rows block
+    /// lookback and zero their gate (`NGramMedia::Blocking`), else 0.
+    pub media_blocking: u64,
 }
 
 impl NGramRowRule {
-    pub fn of(hash: &magnitude_family_contracts::NGramHash) -> Self {
+    pub fn of(hash: &magnitude_family_contracts::NGramHash, vision: bool) -> Self {
         Self {
             context: hash.context,
             heads_per_order: hash.heads_per_order,
             mapped: hash.token_map.as_ref().map_or(0, |map| map.len() as u64),
             boundaries: u64::from(hash.boundary.is_some()),
+            media_blocking: u64::from(
+                vision && hash.media == magnitude_family_contracts::NGramMedia::Blocking,
+            ),
         }
     }
 
     /// `ngram_rows`'s statics.
-    pub fn statics(self) -> [(&'static str, u64); 4] {
+    pub fn statics(self) -> [(&'static str, u64); 5] {
         [
             ("C", self.context),
             ("P", self.heads_per_order),
             ("V", self.mapped),
             ("NB", self.boundaries),
+            ("NM", self.media_blocking),
         ]
     }
 }

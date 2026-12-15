@@ -613,6 +613,7 @@ impl Walks<'_> {
             block_attn_res_segments: HashMap::new(),
             resident_routes: HashMap::new(),
             resident_selects: HashMap::new(),
+            resident_plain_routes: HashMap::new(),
             resident_outputs: HashMap::new(),
             resident_downs: HashMap::new(),
             resident_choices: HashMap::new(),
@@ -761,6 +762,10 @@ struct Preparation<'a> {
     /// The tuning case of each general binding's resident selection: the
     /// unit a streamed layer's selection follows.
     resident_selects: HashMap<GeneralRoutedBinding, RoutedSelectTuning>,
+    /// Resident plain-input (`LowRankGated` `HyperConnections`) general routed
+    /// layers' route tunings, reused with `S = 0` when preparing
+    /// `routed_route_streamed` for streamed banks.
+    resident_plain_routes: HashMap<GeneralRoutedBinding, RoutedRouteSharedTuning>,
     /// Each fused binding's resident output over every row it serves, whose
     /// ranges a streamed layer's combine with the CPU site follows.
     resident_outputs: HashMap<RoutedBinding, RoutedOutputTuning>,
@@ -1390,20 +1395,24 @@ impl<'a> Preparation<'a> {
             }
         }
         let mut sites = Vec::new();
+        let mut low_rank = Vec::new();
         let mut sinkhorn = Vec::new();
         for (index, block) in target.blocks().iter().enumerate() {
             match block.block_streams() {
                 None => {}
-                Some(BlockStreams::LowRank(binding)) => sites.extend(binding.entries().scoped([
-                    sublayer_scope(index, 0),
-                    sublayer_scope(index, 1),
-                    WeightScope::Target,
-                ])),
+                Some(BlockStreams::LowRank(binding)) => {
+                    low_rank.push(binding.geometry);
+                    sites.extend(binding.entries().scoped([
+                        sublayer_scope(index, 0),
+                        sublayer_scope(index, 1),
+                        WeightScope::Target,
+                    ]));
+                }
                 Some(BlockStreams::Sinkhorn(binding)) => sinkhorn.push(binding),
             }
         }
         let mut streams = std::mem::take(&mut self.target.streams);
-        self.streams(&mut streams, &sites, &sinkhorn)?;
+        self.streams(&mut streams, &sites, &low_rank, &sinkhorn)?;
         self.target.streams = streams;
         let b = target.readout();
         let bindings = format!("{b:?}");
@@ -2571,6 +2580,7 @@ impl<'a> Preparation<'a> {
                 ("H", binding.hidden),
                 ("S", binding.streams),
                 ("PR", binding.gate.product()),
+                ("NM", binding.rule.media_blocking),
             ],
             ngram_gate::native_entry_with(ngram_gate::Elements { NW: binding.norm }),
         )?;
@@ -2621,9 +2631,10 @@ impl<'a> Preparation<'a> {
         &mut self,
         prepared: &mut StreamsEntryKernels,
         sites: &[(SiteEntryBindings, WeightScope)],
+        low_rank: &[crate::operators::streams::LowRankGeometry],
         sinkhorn: &[SinkhornBinding],
     ) -> Result<(), CatalogFailure> {
-        if sites.is_empty() && sinkhorn.is_empty() {
+        if sites.is_empty() && low_rank.is_empty() && sinkhorn.is_empty() {
             return Ok(());
         }
         for &binding in sinkhorn {
@@ -2632,6 +2643,7 @@ impl<'a> Preparation<'a> {
             }
             let SinkhornBinding { hidden, streams, exit, .. } = binding;
             let carried = binding.carried();
+            let join_width = streams + streams * streams;
             let label = format!("H={hidden} S={streams} P={carried}");
             let spec = &mut self.spec;
             let site = spec.at_defaults(
@@ -2645,12 +2657,52 @@ impl<'a> Preparation<'a> {
                 stream_collapse::native_entry(),
             )?;
             let join = spec.fixed(
-                &label,
-                &[("H", hidden), ("SN", streams), ("IN", streams + streams * streams)],
+                &format!("H={hidden} SN={streams} IN={join_width}"),
+                &[("H", hidden), ("SN", streams), ("IN", join_width)],
                 stream_join::native_entry(),
             )?;
+            let extract = if exit.previous() == 1 {
+                collapse.clone()
+            } else if let Some(existing) = prepared.extract.get(&(hidden, streams)) {
+                Some(existing.clone())
+            } else {
+                spec.fixed(
+                    &format!("H={hidden} S={streams} P=1"),
+                    &[("H", hidden), ("S", streams), ("P", 1)],
+                    stream_collapse::native_entry(),
+                )?
+            };
+            if let Some(extract) = extract {
+                prepared.extract.insert((hidden, streams), extract);
+            }
             if let (Some(site), Some(collapse), Some(join)) = (site, collapse, join) {
+                prepared.join.insert((hidden, streams, join_width), join.clone());
                 prepared.sinkhorn.insert(binding, SinkhornKernels { site, collapse, join });
+            }
+        }
+        let mut seen_low_rank = HashSet::new();
+        for &geom in low_rank {
+            if !seen_low_rank.insert((geom.hidden, geom.streams)) {
+                continue;
+            }
+            let (hidden, streams) = (geom.hidden, geom.streams);
+            if !prepared.join.contains_key(&(hidden, streams, streams)) {
+                if let Some(join) = self.spec.fixed(
+                    &format!("H={hidden} SN={streams} IN={streams}"),
+                    &[("H", hidden), ("SN", streams), ("IN", streams)],
+                    stream_join::native_entry(),
+                )? {
+                    prepared.join.insert((hidden, streams, streams), join);
+                }
+            }
+            if !prepared.extract.contains_key(&(hidden, streams)) {
+                if let Some(extract) = self.spec.fixed(
+                    &format!("H={hidden} S={streams} P=1"),
+                    &[("H", hidden), ("S", streams), ("P", 1)],
+                    stream_collapse::native_entry(),
+                )? {
+                    prepared.extract.insert((hidden, streams), extract);
+                }
             }
         }
         let downs = ordered_layers(sites.iter().map(|(site, scope)| (site.down, *scope)));
@@ -2842,10 +2894,7 @@ impl<'a> Preparation<'a> {
         let Some(limits) = self.selection_limits else {
             return EVERY_ROW;
         };
-        let slot_bound = limits
-            .max_launch_slots
-            .min(limits.max_launch_rows)
-            .min(limits.max_drafting_slots);
+        let slot_bound = crate::programs::native_shared_head::shared_head_slot_bound(limits);
         let max_slots = magnitude_batching::row_classes(slot_bound)
             .last()
             .copied()
@@ -2863,18 +2912,13 @@ impl<'a> Preparation<'a> {
     fn head_served_bounds(&self, head_plan: &HeadProgramPlan) -> Option<(Range<u64>, Range<u64>)> {
         let limits = self.selection_limits?;
         let row_classes = magnitude_batching::row_classes(limits.max_launch_rows);
-        let max_rows = (*row_classes.last()?) as u64;
         let slot_bound = limits.max_launch_slots.min(limits.max_launch_rows);
         let slot_classes = magnitude_batching::row_classes(slot_bound);
         let method = self.method?;
         let model = self.tuning.model();
         let proposals = method.draft_rows();
         let fronts = model.load.chains_front();
-        let draft_row_bound = if head_plan.has_bank() {
-            max_rows.min(magnitude_kernels::constants::VERIFY_ROWS)
-        } else {
-            max_rows
-        };
+        let banked = head_plan.has_bank();
         let front_max = if fronts {
             row_classes
                 .iter()
@@ -2887,24 +2931,23 @@ impl<'a> Preparation<'a> {
         };
         let mut max_draft_slots = 0u64;
         let mut max_draft_rows = front_max;
-        for slots in slot_classes
-            .iter()
-            .map(|&slots| slots as u64)
-            .filter(|&slots| slots <= (limits.max_drafting_slots as u64).min(draft_row_bound))
-        {
+        for slots in slot_classes.iter().map(|&slots| slots as u64) {
+            let Some(entry_bound) = crate::programs::native_head::head_draft_entry_bound(
+                limits,
+                proposals,
+                banked,
+                slots,
+            ) else {
+                continue;
+            };
             max_draft_slots = max_draft_slots.max(slots);
-            let raw = (slots as usize)
-                .saturating_mul(proposals + 1)
-                .min(draft_row_bound as usize);
-            if let Some(entry_bound) = magnitude_batching::row_class(raw) {
-                if let Some(entry_max) = row_classes
-                    .iter()
-                    .map(|&rows| rows as u64)
-                    .filter(|&rows| rows >= slots && rows <= entry_bound as u64)
-                    .max()
-                {
-                    max_draft_rows = max_draft_rows.max(entry_max);
-                }
+            if let Some(entry_max) = row_classes
+                .iter()
+                .map(|&rows| rows as u64)
+                .filter(|&rows| rows >= slots && rows <= entry_bound)
+                .max()
+            {
+                max_draft_rows = max_draft_rows.max(entry_max);
             }
         }
         if max_draft_rows == 0 {
@@ -2922,15 +2965,11 @@ impl<'a> Preparation<'a> {
         let limits = self.selection_limits?;
         let model = self.tuning.model();
         let draft = model.definition.draft.as_ref()?;
-        let row_classes = magnitude_batching::row_classes(limits.max_launch_rows);
-        let max_rows = (*row_classes.last()?) as u64;
-        let block_row_bound = if draft_plan.has_bank() {
-            max_rows.min(magnitude_kernels::constants::VERIFY_ROWS)
-        } else {
-            max_rows
-        };
+        let method = self.method?;
+        let max_proposals = method.draft_rows();
+        let banked = draft_plan.has_bank();
         let slot_classes = magnitude_batching::row_classes(limits.max_drafting_slots);
-        let generated = self.method?.block_widths();
+        let generated = method.block_widths();
         let mut max_block_rows = 0u64;
         let mut max_output_rows = 0u64;
         let mut max_mask_outputs = 0u64;
@@ -2940,7 +2979,16 @@ impl<'a> Preparation<'a> {
             let mask_rows = block.saturating_sub(1);
             for &slots in &slot_classes {
                 let slots = slots as u64;
-                if slots * block <= block_row_bound {
+                if crate::programs::native_draft::draft_entry_bound(
+                    limits,
+                    max_proposals,
+                    draft,
+                    banked,
+                    slots,
+                    g as u64,
+                )
+                .is_some()
+                {
                     max_slots = max_slots.max(slots);
                     max_block_rows = max_block_rows.max(slots * block);
                     max_output_rows = max_output_rows.max(slots * (g as u64));
@@ -3682,13 +3730,49 @@ impl<'a> Preparation<'a> {
         let shape = binding.shape;
         let activation = binding.activation;
         let epsilon = self.epsilon;
-        let resident_select = RoutedSelectTuning {
-            binding,
-            scopes: scopes.clone(),
-            epsilon,
+        let select = if binding.plain_input {
+            let route_shape = RoutedShape {
+                hidden: shape.hidden,
+                experts: shape.experts,
+                selected: shape.selected,
+                features: shape.intermediate,
+                shared: 0,
+            };
+            let route_tuning = RoutedRouteTuning {
+                norm: Element::f32(),
+                router: binding.router,
+                activation,
+                shape: route_shape,
+                scopes: scopes.clone(),
+                epsilon,
+                decode: true,
+            };
+            let select = self
+                .spec
+                .tuned(&mut self.tuning, &route_tuning)?
+                .map(GeneralRoutedSelectKernel::PlainRoute);
+            self.resident_plain_routes.insert(
+                binding,
+                RoutedRouteSharedTuning {
+                    route: route_tuning,
+                    shared_gate: activation,
+                    shared_up: activation,
+                },
+            );
+            select
+        } else {
+            let resident_select = RoutedSelectTuning {
+                binding,
+                scopes: scopes.clone(),
+                epsilon,
+            };
+            let select = self
+                .spec
+                .tuned(&mut self.tuning, &resident_select)?
+                .map(GeneralRoutedSelectKernel::Select);
+            self.resident_selects.insert(binding, resident_select);
+            select
         };
-        let select = self.spec.tuned(&mut self.tuning, &resident_select)?;
-        self.resident_selects.insert(binding, resident_select);
         let (up_experts, down_experts) = self.decode_reads(&scopes, shape.local_experts);
         let decode = || RoutedExpandDecodeTuning {
             binding,
@@ -4311,6 +4395,25 @@ impl<'a> Preparation<'a> {
                     route.map(|route| super::BankRouteKernels::Fused { activation: b.activation, route }),
                 ))
             }
+            BankedFeedForward::GeneralRouted(b) if b.plain_input => {
+                if layers.is_empty() {
+                    return Ok(([b.shape.experts, b.shape.selected], None));
+                }
+                let entry = "routed_route_streamed";
+                let resident = self.resident_plain_routes.get(&b).cloned().ok_or_else(|| {
+                    failure(entry, "a streamed plain-input layer's route was not prepared before it".into())
+                })?;
+                let route_case = RoutedRouteStreamedTuning {
+                    resident,
+                    layers: layers.to_vec(),
+                    bank,
+                };
+                let route = self.served_projection(DECODE_SERVED, route_case)?;
+                Ok((
+                    [b.shape.experts, b.shape.selected],
+                    route.map(|route| super::BankRouteKernels::Fused { activation: b.activation, route }),
+                ))
+            }
             // A parallel block's routed branch is general: its selection is
             // the branch's.
             BankedFeedForward::GeneralRouted(b) | BankedFeedForward::Parallel(crate::ParallelBinding { routed: b, .. }) => {
@@ -4509,7 +4612,7 @@ impl<'a> Preparation<'a> {
                             head_scope(head_index),
                         ])
                         .collect::<Vec<_>>();
-                    self.streams(&mut prepared, &sites, &[])?;
+                    self.streams(&mut prepared, &sites, &[streams.geometry], &[])?;
                     prepared.kernels(BlockStreams::LowRank(streams))
                 }
                 None => None,
@@ -5019,7 +5122,7 @@ impl<'a> Preparation<'a> {
         if let Some(binding) = draft_plan.streams() {
             let mut streams = std::mem::take(&mut self.draft_kernels().streams);
             let result = self.with_served_rows(block_served.clone(), |this| {
-                this.streams(&mut streams, &[], &[binding])
+                this.streams(&mut streams, &[], &[], &[binding])
             });
             self.draft_kernels().streams = streams;
             result?;
@@ -5681,6 +5784,13 @@ impl<'a> Preparation<'a> {
                         self.vision_kernels()
                             .residual_add
                             .insert(kernel.clone(), native);
+                    }
+                }
+                VisionEntry::Frame => {
+                    if let Some(native) =
+                        self.spec.fixed(&label, statics, vision_frame::native_entry())?
+                    {
+                        self.vision_kernels().frame.insert(kernel.clone(), native);
                     }
                 }
             }

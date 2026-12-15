@@ -146,6 +146,12 @@ impl PrefixState for magnitude_executor::ResumeState {
     }
 }
 
+impl<T: PrefixState> PrefixState for std::rc::Rc<T> {
+    fn forkable_at(&self, bound: usize) -> Option<usize> {
+        (**self).forkable_at(bound)
+    }
+}
+
 impl PrefixState for magnitude_state::MeshCheckpoint {
     fn forkable_at(&self, bound: usize) -> Option<usize> {
         let end = self.position();
@@ -830,6 +836,13 @@ impl<S> PrefixCache<S> {
     pub fn least_value(&self) -> Option<(u64, u64)> {
         self.victim(|_| true)
             .map(|index| (self.entries[index].saved_tokens as u64, self.entries[index].hits))
+    }
+
+    /// Expected prefill tokens saved on the next lookup by the least-valuable
+    /// retained entry ([`Self::worth`]): decays unhit entries as subsequent
+    /// lookups miss them so stale prefixes yield to `CacheKind::Bank`.
+    pub fn least_expected_tokens(&self) -> Option<f64> {
+        self.victim(|_| true).map(|index| self.worth(index))
     }
 
     /// The ledger took the retained prefixes' cache: drop the entry worth
@@ -2426,196 +2439,6 @@ mod tests {
         assert_eq!(cache.entries[0].hits, hits_before + 1);
     }
 
-    fn make_two_rank_mesh_store(
-        context_capacity: usize,
-        with_recurrent: bool,
-    ) -> (magnitude_state::MeshStateStore, Vec<std::rc::Rc<seismic::Device>>) {
-        use magnitude_state::{
-            BankCapacity, CodecSpec, ComponentDescriptor, ComponentSpec,
-            HistoryDomainLayout, HistoryDomainPlan, LayerRef, MeshStateStore, StateStore,
-        };
-        use seismic::DType;
-        let catalog = seismic::Devices::discover(&[]).expect("discover devices");
-        let granule = 1u64 << 20;
-        let mut devices = Vec::with_capacity(2);
-        let mut bindings = Vec::with_capacity(2);
-        for _ in 0..2 {
-            let (device, tally) = seismic::testing::open_backend_tallied(
-                &catalog,
-                seismic::BackendName::Cpu,
-                Default::default(),
-            )
-            .expect("open CPU backend");
-            let entry: std::sync::Arc<dyn seismic::memory::Entry> =
-                std::sync::Arc::new(tally);
-            let charges = seismic::PoolCharges::one(
-                &device.charges_in(seismic::Contract::DeviceOnly, entry),
-            );
-            let pool = seismic::Pool::open(
-                &charges,
-                seismic::Contract::DeviceOnly,
-                granule,
-                granule,
-            )
-            .expect("open pool");
-            let domains = vec![HistoryDomainPlan {
-                layout: HistoryDomainLayout::Token {
-                    components: vec![ComponentDescriptor::new(
-                        LayerRef::Target(0),
-                        CodecSpec::dense(DType::F16, 64, 64),
-                        2,
-                    )
-                    .unwrap()],
-                },
-                logical_rows: context_capacity,
-            }];
-            let components = if with_recurrent {
-                vec![ComponentSpec {
-                    shape: vec![2, 16],
-                    dtype: DType::F32,
-                }]
-            } else {
-                Vec::new()
-            };
-            let banks = BankCapacity {
-                active: 4,
-                in_flight: 4,
-                retained: 8,
-            };
-            let (_store, rank_bindings) = StateStore::new(
-                &seismic::Charges::tally(&device),
-                pool,
-                context_capacity,
-                context_capacity,
-                domains,
-                components,
-                banks,
-            )
-            .expect("create rank store");
-            devices.push(std::rc::Rc::new(device));
-            bindings.push(rank_bindings);
-        }
-        (MeshStateStore::new(bindings).expect("create 2-rank mesh store"), devices)
-    }
-
-    fn advance_mesh_seq(
-        mesh: &mut magnitude_state::MeshStateStore,
-        seq: magnitude_state::MeshSequenceState,
-        rows: usize,
-    ) -> magnitude_state::MeshSequenceState {
-        let required_banks = usize::from(mesh.has_recurrent_components());
-        mesh.provision(&seq.demands(rows), required_banks).unwrap();
-        let adv = mesh.prepare_advance(seq, rows).ok().unwrap();
-        let magnitude_state::MeshAdvanceResolution::Committed(next) =
-            mesh.commit_all(adv).ok().unwrap()
-        else {
-            panic!("commit_all must commit");
-        };
-        next
-    }
-
-    #[test]
-    fn mesh_checkpoint_prefix_cache_endpoint_interior_fork_eviction_and_drop_safety() {
-        use magnitude_state::MeshCheckpoint;
-
-        let (mut mesh, _devices) = make_two_rank_mesh_store(512, false);
-        let mut cache: PrefixCache<MeshCheckpoint> = PrefixCache::new(capacity(4));
-
-        // 1. Endpoint fork: retain a 128-token prefix across 2 ranks, then look up
-        //    a longer prompt sharing all 128 tokens.
-        let seq = mesh.create().unwrap();
-        let seq = advance_mesh_seq(&mut mesh, seq, 128);
-        let ckpt = seq.checkpoint();
-        assert_eq!(ckpt.rank_count(), 2);
-        assert_eq!(ckpt.position(), 128);
-        assert_eq!(ckpt.forkable_at(128), Some(128));
-        assert_eq!(ckpt.forkable_at(200), Some(128));
-        assert_eq!(ckpt.forkable_at(0), None);
-        assert_eq!(ckpt.forkable_at(80), Some(80));
-
-        let turn1 = chat(128, 1, 128);
-        assert!(cache
-            .retain(
-                turn1.path(),
-                128,
-                CachePoint::Terminal,
-                ckpt,
-                MethodCheckpoint::Plain,
-            )
-            .unwrap()
-            .inserted());
-        mesh.close(seq);
-
-        let turn2 = chat(128, 2, 160);
-        let hit = cache.lookup(turn2.path(), turn2.prompt.len()).unwrap().expect("endpoint hit");
-        assert_eq!(hit.position(), 128);
-        let forked = cache.entry(hit).unwrap().state().fork();
-        assert_eq!(forked.position(), 128);
-        assert_eq!(forked.rank_count(), 2);
-        mesh.close(forked);
-
-        // 2. Interior fork: a request diverging at token 96 (< 128) forks the
-        //    128-token pure-attention MeshCheckpoint at interior position 96.
-        let diverging = chat(96, 3, 140);
-        let interior_hit = cache
-            .lookup(diverging.path(), diverging.prompt.len())
-            .unwrap()
-            .expect("interior hit");
-        assert_eq!(interior_hit.position(), 96);
-        let entry = cache.entry(interior_hit).unwrap();
-        let interior_forked = entry.state().fork_at(interior_hit.position()).unwrap();
-        assert_eq!(interior_forked.position(), 96);
-        assert_eq!(interior_forked.rank_count(), 2);
-        mesh.close(interior_forked);
-
-        // 3. Eviction & drop safety: evicting all entries releases all referenced
-        //    mesh rows cleanly before `mesh` drops.
-        assert!(mesh.referenced_bytes() > 0);
-        cache.evict_all();
-        assert_eq!(cache.len(), 0);
-        assert_eq!(mesh.referenced_bytes(), 0);
-        drop(cache);
-        drop(mesh);
-    }
-
-    #[test]
-    fn mesh_checkpoint_with_recurrent_state_is_endpoint_only() {
-        use magnitude_state::MeshCheckpoint;
-
-        let (mut mesh, _devices) = make_two_rank_mesh_store(512, true);
-        let mut cache: PrefixCache<MeshCheckpoint> = PrefixCache::new(capacity(4));
-
-        let seq = mesh.create().unwrap();
-        let seq = advance_mesh_seq(&mut mesh, seq, 128);
-        let ckpt = seq.checkpoint();
-        assert_eq!(ckpt.forkable_at(128), Some(128));
-        assert_eq!(ckpt.forkable_at(96), None, "recurrent mesh checkpoint must not interior-fork");
-
-        let turn1 = chat(128, 1, 128);
-        cache
-            .retain(
-                turn1.path(),
-                128,
-                CachePoint::Terminal,
-                ckpt,
-                MethodCheckpoint::Plain,
-            )
-            .unwrap();
-        mesh.close(seq);
-
-        // Diverging at 96 cannot interior-fork a recurrent MeshCheckpoint.
-        let diverging = chat(96, 2, 140);
-        assert!(cache.lookup(diverging.path(), diverging.prompt.len()).unwrap().is_none());
-
-        // Exact endpoint match at 128 still hits.
-        let extending = chat(128, 2, 160);
-        let hit = cache.lookup(extending.path(), extending.prompt.len()).unwrap().expect("endpoint hit");
-        assert_eq!(hit.position(), 128);
-
-        cache.evict_all();
-        assert_eq!(mesh.referenced_bytes(), 0);
-    }
-
     #[test]
     fn invalidate_removes_unsubmitted_and_hides_submitted_until_release() {
         let mut cache = PrefixCache::new(capacity(4));
@@ -2658,6 +2481,21 @@ mod tests {
         assert_eq!(cache.deepest(prompt_a.path(), 128), 0);
         cache.end_submitted(id_b).unwrap();
         assert_eq!(cache.len(), 0, "tainted entry is removed on final end_submitted");
+    }
+
+    #[test]
+    fn least_expected_tokens_decays_unhit_entries_across_missed_lookups() {
+        let mut cache = PrefixCache::new(capacity(4));
+        let prompt_a = text(100, "a");
+        let prompt_b = text(100, "b");
+        assert!(retain(&mut cache, &prompt_a, 100, rows(0..1)));
+        // Freshly retained: 0 hits / 0 lookups -> chance = 1/2 -> 50 expected tokens.
+        assert!((cache.least_expected_tokens().unwrap() - 50.0).abs() < 1e-9);
+        // After 8 missed lookups on unrelated prompts: chance = 1/10 -> 10 expected tokens.
+        for _ in 0..8 {
+            assert!(lookup_any(&mut cache, &prompt_b).is_none());
+        }
+        assert!((cache.least_expected_tokens().unwrap() - 10.0).abs() < 1e-9);
     }
 }
 

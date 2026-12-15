@@ -77,6 +77,17 @@ impl CallError {
             Self::Output(_) => None,
         }
     }
+
+    /// Whether this call failure came from a terminal logical-device loss
+    /// (`ExecutionError::DeviceLost`).
+    pub fn is_device_lost(&self) -> bool {
+        match self {
+            Self::Execution(error) => error.is_device_lost(),
+            Self::Workflow(error) => error.is_device_lost(),
+            Self::Unfenced { issue, fence } => issue.is_device_lost() || fence.is_device_lost(),
+            Self::Invocation(_) | Self::Output(_) => false,
+        }
+    }
 }
 
 /// A caller-supplied native result does not match the checked entry contract.
@@ -571,6 +582,14 @@ impl TensorError {
             _ => None,
         }
     }
+
+    /// Whether this tensor error came from a terminal logical-device loss.
+    pub fn is_device_lost(&self) -> bool {
+        match self {
+            Self::Execution(error) => error.is_device_lost(),
+            _ => false,
+        }
+    }
 }
 
 impl WorkflowError {
@@ -580,6 +599,14 @@ impl WorkflowError {
         match self {
             Self::TensorView(error) => error.capacity_refusal(),
             _ => None,
+        }
+    }
+
+    /// Whether this workflow error came from a terminal logical-device loss.
+    pub fn is_device_lost(&self) -> bool {
+        match self {
+            Self::TensorView(error) => error.is_device_lost(),
+            _ => false,
         }
     }
 }
@@ -782,6 +809,7 @@ pub mod device {
         pub(crate) info: Executor,
         pub(crate) topology: Arc<DeviceTopology>,
         pub(crate) memory: Arc<crate::memory::DeviceStores>,
+        pub(crate) memory_limits: Arc<seismic_topology::MemoryLimits>,
         pub(crate) capabilities: std::sync::OnceLock<Vec<String>>,
         pub(crate) kind: OpenedKind,
         /// The device's properties, described once by its backend when it
@@ -797,6 +825,9 @@ pub mod device {
         pub(crate) artifacts: Arc<crate::artifacts::ProgramStore>,
         /// Native submission order and CUDA graph replays.
         pub(crate) native: crate::native::NativeState,
+        /// Slab stores whose freed slots deferred absent-table repoints after a
+        /// device error, flushed before subsequent compute submissions.
+        pub(crate) pending_slab_repairs: crate::pool::PendingSlabRepairs,
         /// What the device's recorded graphs hold for their census,
         /// measured on opening where the driver takes it.
         pub(crate) graph_cost: seismic_compiler::graph_cost::GraphCost,
@@ -810,6 +841,20 @@ pub mod device {
             >,
         >,
     }
+    /// Convert a driver-reported host-tier `(available, excess)` reading (Vulkan
+    /// non-device-local GTT / WDDM shared heap, or Windows WDDM CUDA
+    /// `DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`) into [`crate::HostTierHeadroom`].
+    ///
+    /// Neither Linux CUDA (`cuMemHostRegister_v2`) nor Linux Vulkan
+    /// (`vkAllocateMemory` on `HOST_VISIBLE` / GTT heaps) uses POSIX `mlock(2)`,
+    /// so process `RLIMIT_MEMLOCK` (commonly 8 MiB under `systemd --user` or
+    /// non-root containers) never bounds host-tier headroom (#511).
+    fn host_tier_headroom_from_driver(
+        driver: Option<(u64, u64)>,
+    ) -> Option<crate::HostTierHeadroom> {
+        driver.map(|(available, excess)| crate::HostTierHeadroom { available, excess })
+    }
+
     impl DeviceInner {
         /// The device did work, a submission or an allocation: its test
         /// ran there (`seismic_lang::registry::TestDevice::ran`).
@@ -827,6 +872,15 @@ pub mod device {
         }
         pub fn info(&self) -> &Executor {
             &self.info
+        }
+        /// Configured RAM/VRAM limits active on the inventory this device was
+        /// opened from.
+        pub fn memory_limits(&self) -> &Arc<seismic_topology::MemoryLimits> {
+            &self.memory_limits
+        }
+        /// Fresh host RAM sample read with this device's configured host limits.
+        pub fn host_sample(&self) -> seismic_discovery::HostSample {
+            seismic_discovery::host_sample_with_limits(&self.memory_limits.host)
         }
         /// Process-unique monotonic identifier of this opened device.
         pub fn device_id(&self) -> u64 {
@@ -864,34 +918,35 @@ pub mod device {
                 OpenedKind::Metal(_) => false,
             }
         }
-        /// Live headroom of a discrete device's non-device-local / shared
-        /// system heap (Vulkan GTT / WDDM shared heap, or Windows WDDM CUDA
+        /// Live headroom of a discrete device's driver-capped non-device-local /
+        /// shared system heap (Vulkan GTT / WDDM shared heap, Windows WDDM CUDA
         /// `DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`), keeping command-submission
         /// headroom free; `None` on backends or platforms without a separate
-        /// driver-bounded host-tier heap.
+        /// driver-bounded host-tier aperture (#511).
         pub fn host_tier_headroom(&self) -> Option<crate::HostTierHeadroom> {
-            match &self.kind {
+            let driver = match &self.kind {
                 #[cfg(not(target_os = "macos"))]
-                OpenedKind::Vulkan(opened) => opened
-                    .service()
-                    .host_tier_room()
-                    .map(|(available, excess)| crate::HostTierHeadroom { available, excess }),
+                OpenedKind::Vulkan(opened) => opened.service().host_tier_room(),
                 OpenedKind::Cuda(opened) => {
                     let service = opened.service();
                     if service.memory_is_host() {
                         return None;
                     }
-                    let luid = service.luid()?;
-                    let info = seismic_discovery::dxgi_non_local_video_memory(luid)?;
-                    seismic_cuda::wddm_non_local_room(
-                        info.budget,
-                        info.current_usage,
-                        service.registered_host_bytes(),
-                    )
-                    .map(|(available, excess)| crate::HostTierHeadroom { available, excess })
+                    let registered = service.registered_host_bytes();
+                    service
+                        .luid()
+                        .and_then(seismic_discovery::dxgi_non_local_video_memory)
+                        .and_then(|info| {
+                            seismic_cuda::wddm_non_local_room(
+                                info.budget,
+                                info.current_usage,
+                                registered,
+                            )
+                        })
                 }
                 _ => None,
-            }
+            };
+            host_tier_headroom_from_driver(driver)
         }
         /// Live local VRAM budget and remaining headroom on a Windows WDDM
         /// discrete device (`DXGI_MEMORY_SEGMENT_GROUP_LOCAL` bounded by
@@ -909,7 +964,7 @@ pub mod device {
             if !own_memory {
                 return None;
             }
-            match &self.kind {
+            let raw = match &self.kind {
                 OpenedKind::Cuda(opened) => {
                     let service = opened.service();
                     let dxgi = service.luid().and_then(seismic_discovery::dxgi_local_video_memory);
@@ -936,6 +991,45 @@ pub mod device {
                     Some(crate::DeviceLocalHeadroom {
                         budget: mb.heap_budget_bytes,
                         left: mb.heap_budget_bytes.saturating_sub(mb.heap_usage_bytes),
+                    })
+                }
+                _ => None,
+            }?;
+            let limit = self
+                .memory_limits
+                .for_physical(&self.topology, self.info.physical());
+            let mut budget = raw.budget;
+            let mut left = raw.left;
+            if let Some(reserve) = limit.reserve_bytes {
+                budget = budget.saturating_sub(reserve);
+                left = left.saturating_sub(reserve);
+            }
+            if let Some(max_bytes) = limit.max_bytes {
+                budget = budget.min(max_bytes);
+                left = left.min(max_bytes.saturating_sub(self.allocated()));
+            }
+            Some(crate::DeviceLocalHeadroom { budget, left })
+        }
+        /// Live read-only Vulkan heap headroom (`left`, `device_local_left`,
+        /// `max_block_left`) on a unified Vulkan device (`DeviceMemory::Host`)
+        /// without mutating driver-memory charges, for per-block elastic bank
+        /// growth guards; `None` on discrete or non-Vulkan devices.
+        pub fn unified_heap_headroom(&self) -> Option<crate::memory::Grant> {
+            let unified_host = self
+                .topology
+                .physical_device(self.info.physical())
+                .is_some_and(|physical| physical.memory() == seismic_topology::DeviceMemory::Host);
+            if !unified_host {
+                return None;
+            }
+            match &self.kind {
+                #[cfg(not(target_os = "macos"))]
+                OpenedKind::Vulkan(opened) => {
+                    let h = opened.service().heap_headroom();
+                    Some(crate::memory::Grant {
+                        left: h.left,
+                        device_local_left: Some(h.device_local_left),
+                        max_block_left: Some(h.max_block_left),
                     })
                 }
                 _ => None,
@@ -1169,7 +1263,14 @@ pub mod device {
         pub fn reconcile_driver_memory(&self) -> Option<crate::memory::Grant> {
             match &self.kind {
                 #[cfg(not(target_os = "macos"))]
-                OpenedKind::Vulkan(opened) => Some(crate::memory::Grant { left: opened.service().reconcile_driver_memory() }),
+                OpenedKind::Vulkan(opened) => {
+                    let h = opened.service().reconcile_driver_headroom();
+                    Some(crate::memory::Grant {
+                        left: h.left,
+                        device_local_left: Some(h.device_local_left),
+                        max_block_left: Some(h.max_block_left),
+                    })
+                }
                 #[cfg(target_os = "macos")]
                 OpenedKind::Metal(opened) => {
                     opened.service().request_residency();
@@ -1214,6 +1315,35 @@ pub mod device {
                 .first()
                 .expect("an opened executor places device storage");
             self.topology.access_path(*path).expect("a placement's path belongs to its topology").store()
+        }
+    }
+
+    #[cfg(test)]
+    mod host_tier_headroom_tests {
+        use super::host_tier_headroom_from_driver;
+
+        #[test]
+        fn driver_host_tier_headroom_passes_through_without_rlimit_memlock_clamp() {
+            const GIB: u64 = 1 << 30;
+            // Issue #511: Linux discrete Vulkan GTT (e.g. ~30.8 GiB on a 62 GiB host)
+            // and Windows WDDM non-local readings pass straight through without POSIX
+            // `RLIMIT_MEMLOCK` clamping (which defaults to 8 MiB under `systemd --user`).
+            assert_eq!(
+                host_tier_headroom_from_driver(Some((30 * GIB, 0))),
+                Some(crate::HostTierHeadroom {
+                    available: 30 * GIB,
+                    excess: 0,
+                })
+            );
+            assert_eq!(
+                host_tier_headroom_from_driver(Some((0, 2 * GIB))),
+                Some(crate::HostTierHeadroom {
+                    available: 0,
+                    excess: 2 * GIB,
+                })
+            );
+            // Linux discrete CUDA / unified devices without a separate driver aperture: unconstrained.
+            assert_eq!(host_tier_headroom_from_driver(None), None);
         }
     }
 }

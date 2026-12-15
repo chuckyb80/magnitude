@@ -30,12 +30,12 @@ use magnitude_engine::worker::{
 };
 use magnitude_engine::worker::protocol::{LoadProgress, MemoryObservation, RoomAnswer};
 use magnitude_service_contracts::models::{
-    ContextChoice, DrafterChoice, InstalledModelPackages as _, LoadedPackages, MemoryShortage,
-    ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntryState, ModelAssessments,
-    ModelAssessmentsSnapshot, ModelId, ModelInstance, ModelInstanceId, ModelInstancesInvalidation,
-    ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan, ModelLoadStage,
-    ModelOptimizationProgress, ModelOptimizer, ModelPackageId, ModelServingConfiguration,
-    PackageRemover, ServableModelBundle, ServingProfile,
+    ContextChoice, DrafterChoice, InstalledModelPackages as _, LoadedPackages, LocalModelState,
+    MemoryShortage, ModelAssessment, ModelAssessmentDomainSnapshot, ModelAssessmentEntryState,
+    ModelAssessments, ModelAssessmentsSnapshot, ModelId, ModelInstance, ModelInstanceId,
+    ModelInstancesInvalidation, ModelInstancesSnapshot, ModelLoadDevice, ModelLoadPlan,
+    ModelLoadStage, ModelOptimizationProgress, ModelOptimizer, ModelPackageId,
+    ModelServingConfiguration, PackageRemover, ServableModelBundle, ServingProfile,
 };
 use magnitude_service_contracts::{HardwareDeviceId, InventoryError};
 use magnitude_service_models::{
@@ -61,13 +61,15 @@ use crate::hardware::execution_backend;
 use crate::memory_domains::instance_allocation;
 use crate::worker_process::WorkerLauncher;
 
-/// How long a ready instance with no lease stays resident.
-pub const MODEL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-/// How long a released worker has to answer its shutdown — and, once answered, to finish exiting
-/// — before it is killed.
+/// How long a released worker has to answer its shutdown (`Unloaded`) before it is killed.
 pub(crate) const GRACEFUL_EXIT: std::time::Duration = std::time::Duration::from_secs(2);
-/// The same bound for an explicit stop, which must end active execution promptly.
+/// The same pre-answer bound for an explicit stop, which must end active execution promptly.
 const INTERRUPTED_ANSWER: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long a worker that has already answered `Unloaded` (so every durable effect is settled and
+/// only OS process exit / kernel GPU BO teardown remains) has to exit before being force-killed.
+/// Independent of `interrupted`, because a `SIGKILL` cannot accelerate kernel `exit_group` /
+/// `amdgpu` BO release across large VRAM/GTT allocations.
+const POST_ANSWER_EXIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// How long a load retries `InsufficientMemory` after a previous worker exited, giving the OS
 /// (e.g. macOS's 1s `host_statistics64` cache window and IOGPU teardown) time to surface the
 /// reclaimed memory before concluding the machine lacks room.
@@ -98,8 +100,8 @@ pub struct ResidencyEnvironment {
     pub assessor: Option<Arc<ModelAssessor>>,
     /// The service process's device catalog: previews read it.
     pub catalog: Arc<Devices>,
-    /// [`MODEL_IDLE_TIMEOUT`] in the service.
-    pub idle_timeout: std::time::Duration,
+    /// How long a ready instance with no lease stays resident; `None` disables idle unloading.
+    pub idle_timeout: Arc<std::sync::RwLock<Option<std::time::Duration>>>,
     pub launcher: WorkerLauncher,
     /// Shared by every load and optimization for its lifetime, against the measurement job.
     pub device: DeviceLock,
@@ -137,6 +139,83 @@ struct EngineResidency {
     /// When the most recent worker process finished exiting, so an immediately following load
     /// allows the OS a brief settle window to surface the reclaimed memory.
     last_release: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+}
+
+/// Why an inference request's model could not be bound: either a rich user-facing `NotFound`
+/// message (already formatted with loaded/available models) or an underlying inventory error.
+#[derive(Debug)]
+pub enum InferenceResolutionError {
+    NotFound(String),
+    Inventory(InventoryError),
+}
+
+impl From<InventoryError> for InferenceResolutionError {
+    fn from(error: InventoryError) -> Self {
+        Self::Inventory(error)
+    }
+}
+
+/// Maximum available model IDs listed inline in a 404 message before summarizing the remainder.
+const MAX_LISTED_MODELS_IN_ERROR: usize = 10;
+
+fn is_explicit_magnitude_id(raw: &str) -> bool {
+    raw.starts_with("hf:") || raw.starts_with("local:")
+}
+
+fn format_model_list(models: &[ModelId]) -> String {
+    let shown = models
+        .iter()
+        .take(MAX_LISTED_MODELS_IN_ERROR)
+        .map(ModelId::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if models.len() > MAX_LISTED_MODELS_IN_ERROR {
+        format!(
+            "{shown}, and {} more (see GET /v1/models)",
+            models.len() - MAX_LISTED_MODELS_IN_ERROR
+        )
+    } else {
+        shown
+    }
+}
+
+fn format_model_not_found(
+    requested: Option<&str>,
+    active: Option<&ModelId>,
+    available: &[ModelId],
+    explicit_not_installed: bool,
+) -> String {
+    if explicit_not_installed {
+        let name = requested.unwrap_or_default();
+        let mut parts = vec![format!("Model '{name}' is not installed.")];
+        if let Some(loaded) = active {
+            parts.push(format!("Currently loaded: {loaded}."));
+        }
+        if available.is_empty() {
+            parts.push("No models are currently installed in Magnitude.".to_owned());
+        } else {
+            parts.push(format!("Available models: {}.", format_model_list(available)));
+        }
+        return parts.join(" ");
+    }
+    if available.is_empty() {
+        return match requested {
+            Some(name) => format!(
+                "Model '{name}' not found: no models are loaded or available for inference. Download a model in Magnitude first."
+            ),
+            None => "No model specified and no models are loaded or available for inference. Download a model in Magnitude first.".to_owned(),
+        };
+    }
+    let count = available.len();
+    let list = format_model_list(available);
+    match requested {
+        Some(name) => format!(
+            "Model '{name}' not found: no model is currently loaded, and {count} models are available ({list}). Load a model in Magnitude or specify one of these model IDs."
+        ),
+        None => format!(
+            "No model specified and no model is currently loaded; {count} models are available ({list}). Load a model in Magnitude or specify one of these model IDs."
+        ),
+    }
 }
 
 /// The model instances this service holds: residency, load plans and host-only resolution.
@@ -219,7 +298,18 @@ impl ModelInstances {
     /// it would serve. A model whose assessment failed, or a service without an assessment pool,
     /// serves the full context, guarded only by the engine's own resource plan.
     async fn serving_target(&self, model_id: &str) -> Result<ResolvedResidencyTarget, InventoryError> {
-        let (target, _) = self.target(model_id)?;
+        let resolved = self
+            .environment
+            .model_variants
+            .resolve_model_id(model_id)?;
+        self.serving_target_for(resolved).await
+    }
+
+    async fn serving_target_for(
+        &self,
+        model_id: ModelId,
+    ) -> Result<ResolvedResidencyTarget, InventoryError> {
+        let (target, _) = self.target_for(model_id.clone())?;
         let Some(assessments) = self.assessments.get() else {
             return Ok(target);
         };
@@ -241,7 +331,7 @@ impl ModelInstances {
                     // Re-read the serving configuration after assessment settles so any
                     // automatic drafter shedding/restoration for `expected_choice` that landed
                     // while waiting is reflected in the loaded bundle.
-                    let (fresh_target, fresh_drafter_choice) = self.target(model_id)?;
+                    let (fresh_target, fresh_drafter_choice) = self.target_for(model_id.clone())?;
                     if self
                         .environment
                         .model_variants
@@ -278,6 +368,11 @@ impl ModelInstances {
     /// Unload `model_id` immediately if it is resident and idle (no active leases or queued waiters).
     pub async fn release_idle_model(&self, model_id: ModelId) {
         let _ = self.residency.release_idle_model(model_id).await;
+    }
+
+    /// Recompute the active idle-unload deadline from the shared timeout without unloading.
+    pub async fn refresh_idle_timeout(&self) -> Result<(), InventoryError> {
+        self.residency.refresh_idle_timeout().await
     }
 
     /// Cancel any background kernel optimization jobs targeting `model_id`'s bundle (for example
@@ -344,13 +439,110 @@ impl ModelInstances {
         })
     }
 
-    /// Lease `model_id` for inference, loading it if needed.
+    /// Visible installed `Ready` models not explicitly refused by this machine's assessments.
+    async fn servable_model_ids(&self) -> Result<Vec<ModelId>, InventoryError> {
+        let local = self.environment.model_variants.local_models_snapshot()?;
+        let assessment_snapshot = match self.assessments.get() {
+            Some(assessments) => assessments.snapshot().await.ok(),
+            None => None,
+        };
+        let mut servable = Vec::new();
+        for model in local.models {
+            if !matches!(model.state, LocalModelState::Ready { .. }) {
+                continue;
+            }
+            if let Some(snapshot) = assessment_snapshot.as_ref() {
+                if let Ok(configuration) = self
+                    .environment
+                    .model_variants
+                    .serving_configuration(&model.model_id)
+                {
+                    let expected_choice = self
+                        .environment
+                        .model_variants
+                        .model_context_choice(&model.model_id);
+                    if matches!(
+                        served_profile(
+                            snapshot,
+                            &model.model_id,
+                            &configuration.profile,
+                            expected_choice,
+                        ),
+                        ServedProfile::Refused(_)
+                    ) {
+                        continue;
+                    }
+                }
+            }
+            servable.push(model.model_id);
+        }
+        Ok(servable)
+    }
+
+    /// Resolve an inference protocol's `model` field using two-tier rules:
+    /// 1. Explicit Magnitude references (`hf:`, `local:`, or known legacy catalog aliases)
+    ///    resolve strictly and never silently substitute another model.
+    /// 2. Omitted, empty, generic (`local-model`, `auto`, `default`, `local`), or third-party
+    ///    harness model names resolve to the currently active (`Ready` / `Loading` / incoming)
+    ///    model, or to the sole servable installed model when vacant.
+    pub async fn resolve_inference_model(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<ModelId, InferenceResolutionError> {
+        let requested = requested.map(str::trim).filter(|value| !value.is_empty());
+        if let Some(raw) = requested {
+            match self.environment.model_variants.resolve_model_id(raw) {
+                Ok(model_id) => {
+                    match self.environment.model_variants.serving_configuration(&model_id) {
+                        Err(InventoryError::NotFound(_)) => {
+                            let active = self.residency.active_model().await.ok().flatten();
+                            let available = self.servable_model_ids().await.unwrap_or_default();
+                            return Err(InferenceResolutionError::NotFound(
+                                format_model_not_found(
+                                    Some(raw),
+                                    active.as_ref(),
+                                    &available,
+                                    true,
+                                ),
+                            ));
+                        }
+                        Ok(_) | Err(_) => return Ok(model_id),
+                    }
+                }
+                Err(_) if is_explicit_magnitude_id(raw) => {
+                    let active = self.residency.active_model().await.ok().flatten();
+                    let available = self.servable_model_ids().await.unwrap_or_default();
+                    return Err(InferenceResolutionError::NotFound(
+                        format_model_not_found(Some(raw), active.as_ref(), &available, true),
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(active) = self.residency.active_model().await? {
+            return Ok(active);
+        }
+        let available = self.servable_model_ids().await?;
+        if available.len() == 1 {
+            return Ok(available[0].clone());
+        }
+        Err(InferenceResolutionError::NotFound(format_model_not_found(
+            requested,
+            None,
+            &available,
+            false,
+        )))
+    }
+
+    /// Lease a model for inference, resolving omitted/generic/third-party names when appropriate
+    /// and loading the resolved model if needed.
     pub async fn acquire_for_inference(
         &self,
-        model_id: &str,
+        requested: Option<&str>,
         progress: Option<LoadingObserver>,
-    ) -> Result<ResidencyLease<ResidentEngine>, InventoryError> {
-        let target = self.serving_target(model_id).await?;
+    ) -> Result<(ModelId, ResidencyLease<ResidentEngine>), InferenceResolutionError> {
+        let model_id = self.resolve_inference_model(requested).await?;
+        let target = self.serving_target_for(model_id.clone()).await?;
         let _request = self.requested(&target);
         match self
             .residency
@@ -360,7 +552,7 @@ impl ModelInstances {
             )
             .await?
         {
-            ResidencyGrant::Lease(lease) => Ok(self.admitted(lease).await),
+            ResidencyGrant::Lease(lease) => Ok((model_id, self.admitted(lease).await)),
             ResidencyGrant::Ready(_) => {
                 unreachable!("an inference acquisition is granted with a lease")
             }
@@ -398,9 +590,27 @@ impl ModelInstances {
         self.residency.subscribe()
     }
 
-    /// The model's host chat semantics, for operations that never lease or load (§8.5).
+    /// The model's host chat semantics for strict explicit-ID lookups (properties, template apply).
     pub async fn host(&self, model_id: &str) -> Result<Arc<HostArtifacts>, InventoryError> {
         let (target, _) = self.target(model_id)?;
+        Ok(Arc::clone(
+            &self
+                .environment
+                .configurations
+                .resolve(&target.configuration)
+                .await?
+                .host,
+        ))
+    }
+
+    /// The model's host chat semantics for inference protocol operations (`count_tokens`), using
+    /// the same two-tier model resolution as generation without leasing or loading.
+    pub async fn host_for_inference(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Arc<HostArtifacts>, InferenceResolutionError> {
+        let model_id = self.resolve_inference_model(requested).await?;
+        let (target, _) = self.target_for(model_id)?;
         Ok(Arc::clone(
             &self
                 .environment
@@ -419,6 +629,13 @@ impl ModelInstances {
             .environment
             .model_variants
             .resolve_model_id(model_id)?;
+        self.target_for(model_id)
+    }
+
+    fn target_for(
+        &self,
+        model_id: ModelId,
+    ) -> Result<(ResolvedResidencyTarget, DrafterChoice), InventoryError> {
         let configuration = self.environment.model_variants.serving_configuration(&model_id)?;
         let drafter_choice = self.environment.model_variants.drafter_choice(&model_id)?;
         Ok((
@@ -786,11 +1003,12 @@ fn preview_failure<S: StoredRecords>(
         PreviewError::MemoryObservationUnavailable { .. } => ("memory_observation_unavailable", true),
         PreviewError::InsufficientMemory { store, memory } => {
             return ModelOperationFailure::MemoryShortage {
-                store: store.clone(),
                 shortage: MemoryShortage::Blocked {
                     required_bytes: memory.required,
                     available_bytes: memory.available,
+                    domain: Some(super::memory_shortage_domain(store)),
                 },
+                store: store.clone(),
             };
         }
         PreviewError::WeightBound(bound) => return ModelOperationFailure::WeightBound(*bound),
@@ -817,11 +1035,12 @@ fn load_failure<S: StoredRecords>(
     let code = match &error {
         LoadError::InsufficientMemory { store, memory, .. } => {
             return ModelOperationFailure::MemoryShortage {
-                store: store.clone(),
                 shortage: MemoryShortage::Blocked {
                     required_bytes: memory.required,
                     available_bytes: memory.available,
+                    domain: Some(super::memory_shortage_domain(store)),
                 },
+                store: store.clone(),
             };
         }
         LoadError::WeightBound(bound) => return ModelOperationFailure::WeightBound(*bound),
@@ -829,7 +1048,7 @@ fn load_failure<S: StoredRecords>(
         LoadError::Unsupported(_) => "unsupported_model",
         LoadError::Device(_) => "device_unavailable",
         LoadError::MemoryObservationUnavailable { .. } => "memory_observation_unavailable",
-        LoadError::DeviceLost { .. } => "device_lost",
+        LoadError::DeviceLost { .. } => super::DEVICE_LOST_FAILURE_CODE,
         LoadError::WorkerLost { .. } => "worker_exited",
         LoadError::Configuration { .. } => "invalid_model_configuration",
         LoadError::PricesPending { .. } => {
@@ -1002,21 +1221,23 @@ async fn release_worker_process(
     interrupt_immediately: bool,
     interruption: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ModelOperationFailure> {
-    // Shutdown first in every case: the worker ends its open requests with
-    // `ModelUnloaded { Shutdown }` (`model_instance_stopped`), then its process ends. An
-    // interrupted release bounds its answer and post-answer exit by the short bound instead of
-    // the graceful one.
-    worker.shutdown();
-    let mut interrupted = interrupt_immediately;
-    let bound = |interrupted: bool| {
-        if interrupted {
+    // If the worker already answered `Unloaded` (e.g. a self-unload on memory pressure or device
+    // loss), skip sending a redundant `Shutdown` over the already-closed session and enter the
+    // post-answer exit phase directly. Otherwise ask it to shut down first so it ends its open
+    // requests with `ModelUnloaded { Shutdown }` (`model_instance_stopped`).
+    let mut answered = worker.answered_shutdown();
+    if !answered {
+        worker.shutdown();
+    }
+    let mut watch_interruption = !answered && !interrupt_immediately;
+    let mut deadline = tokio::time::Instant::now()
+        + if answered {
+            POST_ANSWER_EXIT
+        } else if interrupt_immediately {
             INTERRUPTED_ANSWER
         } else {
             GRACEFUL_EXIT
-        }
-    };
-    let mut deadline = tokio::time::Instant::now() + bound(interrupted);
-    let mut answered = false;
+        };
     let mut killed = false;
     loop {
         match worker.try_wait() {
@@ -1024,20 +1245,26 @@ async fn release_worker_process(
             Ok(None) => {
                 if !answered && worker.answered_shutdown() {
                     answered = true;
-                    // Once the worker answers `Unloaded`, bound how long it may linger in
-                    // post-answer teardown before force-killing it so a wedged cleanup cannot
-                    // hold residency in `Stopping` forever.
-                    deadline = tokio::time::Instant::now() + bound(interrupted);
+                    watch_interruption = false;
+                    // Once the worker answers `Unloaded`, all durable effects are settled and only
+                    // OS process exit / driver BO release remains. Bound it by `POST_ANSWER_EXIT`
+                    // regardless of `interrupted` so a genuinely wedged worker still gets
+                    // force-killed without falsely killing slow kernel VRAM/GTT teardown.
+                    deadline = tokio::time::Instant::now() + POST_ANSWER_EXIT;
                 }
                 if killed || tokio::time::Instant::now() < deadline {
                     tokio::select! {
                         biased;
-                        changed = interruption.changed() => {
-                            if changed.is_ok() && *interruption.borrow() {
-                                interrupted = true;
-                                deadline = deadline.min(
-                                    tokio::time::Instant::now() + INTERRUPTED_ANSWER,
-                                );
+                        changed = interruption.changed(), if watch_interruption => {
+                            match changed {
+                                Ok(()) if *interruption.borrow() => {
+                                    watch_interruption = false;
+                                    deadline = deadline.min(
+                                        tokio::time::Instant::now() + INTERRUPTED_ANSWER,
+                                    );
+                                }
+                                Ok(()) => {}
+                                Err(_) => watch_interruption = false,
                             }
                         }
                         () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
@@ -1699,8 +1926,12 @@ impl ModelResidencyDriver for EngineResidency {
         );
     }
 
-    fn idle_timeout(&self) -> std::time::Duration {
-        self.environment.idle_timeout
+    fn idle_timeout(&self) -> Option<std::time::Duration> {
+        *self
+            .environment
+            .idle_timeout
+            .read()
+            .expect("idle timeout lock poisoned")
     }
 
     fn demand_ended(&self) {
@@ -2710,27 +2941,93 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn release_worker_process_force_kills_worker_that_hangs_after_answering_shutdown() {
+    async fn release_worker_process_skips_shutdown_on_self_unload_and_force_kills_at_post_answer_bound() {
+        // Self-unload: already answered `Unloaded` on entry -> skips redundant `shutdown()` and
+        // waits the full `POST_ANSWER_EXIT` bound before force-killing.
         let worker = HangingShutdownWorker::new(true);
         let (_tx, mut rx) = tokio::sync::watch::channel(false);
         let start = tokio::time::Instant::now();
         release_worker_process(&worker, false, &mut rx)
             .await
             .expect("worker force-killed and retired");
-        assert_eq!(worker.shutdown_calls.load(Ordering::Acquire), 1);
+        assert_eq!(worker.shutdown_calls.load(Ordering::Acquire), 0);
         assert_eq!(worker.terminate_calls.load(Ordering::Acquire), 1);
-        assert!(start.elapsed() >= GRACEFUL_EXIT);
+        assert!(start.elapsed() >= POST_ANSWER_EXIT);
 
-        // Escalated/interrupted release uses the shorter bound after answering shutdown.
+        // Even with `interrupt_immediately = true`, a self-unloaded worker still gets the full
+        // `POST_ANSWER_EXIT` bound for OS process / kernel BO teardown.
         let fast_worker = HangingShutdownWorker::new(true);
         let (_tx2, mut rx2) = tokio::sync::watch::channel(true);
         let start = tokio::time::Instant::now();
         release_worker_process(&fast_worker, true, &mut rx2)
             .await
-            .expect("interrupted worker force-killed promptly");
+            .expect("interrupted self-unloaded worker force-killed at post-answer bound");
+        assert_eq!(fast_worker.shutdown_calls.load(Ordering::Acquire), 0);
         assert_eq!(fast_worker.terminate_calls.load(Ordering::Acquire), 1);
+        assert!(start.elapsed() >= POST_ANSWER_EXIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_worker_process_interrupted_shortens_only_pre_answer_wait() {
+        // Worker never answers shutdown: `interrupt_immediately` shortens pre-answer kill to
+        // `INTERRUPTED_ANSWER`, whereas a non-interrupted release waits `GRACEFUL_EXIT`.
+        let unresponsive_fast = HangingShutdownWorker::new(false);
+        let (_tx, mut rx) = tokio::sync::watch::channel(true);
+        let start = tokio::time::Instant::now();
+        release_worker_process(&unresponsive_fast, true, &mut rx)
+            .await
+            .expect("unresponsive worker killed promptly");
+        assert_eq!(unresponsive_fast.shutdown_calls.load(Ordering::Acquire), 1);
+        assert_eq!(unresponsive_fast.terminate_calls.load(Ordering::Acquire), 1);
         assert!(start.elapsed() >= INTERRUPTED_ANSWER);
         assert!(start.elapsed() < GRACEFUL_EXIT);
+
+        let unresponsive_graceful = HangingShutdownWorker::new(false);
+        let (_tx2, mut rx2) = tokio::sync::watch::channel(false);
+        let start = tokio::time::Instant::now();
+        release_worker_process(&unresponsive_graceful, false, &mut rx2)
+            .await
+            .expect("unresponsive worker killed at graceful bound");
+        assert_eq!(unresponsive_graceful.shutdown_calls.load(Ordering::Acquire), 1);
+        assert_eq!(unresponsive_graceful.terminate_calls.load(Ordering::Acquire), 1);
+        assert!(start.elapsed() >= GRACEFUL_EXIT);
+        assert!(start.elapsed() < POST_ANSWER_EXIT);
+
+        // Interruption arriving mid-wait before `Unloaded` shortens the pre-answer deadline to
+        // `INTERRUPTED_ANSWER` from the interruption point.
+        let escalated_unresponsive = HangingShutdownWorker::new(false);
+        let (tx_esc, mut rx_esc) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let _ = tx_esc.send(true);
+        });
+        let start = tokio::time::Instant::now();
+        release_worker_process(&escalated_unresponsive, false, &mut rx_esc)
+            .await
+            .expect("escalated unresponsive worker killed promptly");
+        assert_eq!(escalated_unresponsive.shutdown_calls.load(Ordering::Acquire), 1);
+        assert_eq!(escalated_unresponsive.terminate_calls.load(Ordering::Acquire), 1);
+        assert!(start.elapsed() >= std::time::Duration::from_millis(50) + INTERRUPTED_ANSWER);
+        assert!(start.elapsed() < GRACEFUL_EXIT);
+
+        // Worker answers shutdown quickly, then takes longer than `GRACEFUL_EXIT` (3s) in OS
+        // exit_group / GPU BO teardown while `interrupted` is asserted both before and after the
+        // answer: must NOT be killed before `POST_ANSWER_EXIT`.
+        let slow_os_exit = Arc::new(HangingShutdownWorker::new(false));
+        let (tx3, mut rx3) = tokio::sync::watch::channel(false);
+        let worker_bg = Arc::clone(&slow_os_exit);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            worker_bg.answered.store(true, Ordering::Release);
+            let _ = tx3.send(true);
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            worker_bg.exited.store(true, Ordering::Release);
+        });
+        release_worker_process(slow_os_exit.as_ref(), true, &mut rx3)
+            .await
+            .expect("clean exit within POST_ANSWER_EXIT");
+        assert_eq!(slow_os_exit.shutdown_calls.load(Ordering::Acquire), 1);
+        assert_eq!(slow_os_exit.terminate_calls.load(Ordering::Acquire), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2747,6 +3044,7 @@ mod tests {
         release_worker_process(worker.as_ref(), false, &mut rx)
             .await
             .expect("clean exit");
+        assert_eq!(worker.shutdown_calls.load(Ordering::Acquire), 1);
         assert_eq!(worker.terminate_calls.load(Ordering::Acquire), 0);
     }
 
@@ -2932,5 +3230,52 @@ mod tests {
         );
         assert_eq!(outcome.0, "standalone-measured");
         assert_eq!(*loaded_bundle.lock().unwrap(), "standalone-measured");
+    }
+
+    #[test]
+    fn explicit_magnitude_id_classification_separates_namespaces_from_generic_aliases() {
+        assert!(is_explicit_magnitude_id("hf:owner/repo/model.gguf"));
+        assert!(is_explicit_magnitude_id("hf:malformed"));
+        assert!(is_explicit_magnitude_id("local:my-model-q4:0123456789ab"));
+        assert!(is_explicit_magnitude_id("local:malformed"));
+
+        assert!(!is_explicit_magnitude_id("local"));
+        assert!(!is_explicit_magnitude_id("local-model"));
+        assert!(!is_explicit_magnitude_id("default"));
+        assert!(!is_explicit_magnitude_id("auto"));
+        assert!(!is_explicit_magnitude_id("claude-sonnet-4-5"));
+        assert!(!is_explicit_magnitude_id("gpt-4o"));
+    }
+
+    #[test]
+    fn model_not_found_messages_include_loaded_and_available_models() {
+        let model_a: ModelId = "hf:owner/repo-a/model-a.gguf".parse().unwrap();
+        let model_b: ModelId = "hf:owner/repo-b/model-b.gguf".parse().unwrap();
+
+        let explicit_miss = format_model_not_found(
+            Some("hf:owner/missing/file.gguf"),
+            Some(&model_a),
+            &[model_a.clone(), model_b.clone()],
+            true,
+        );
+        assert!(explicit_miss.contains("Model 'hf:owner/missing/file.gguf' is not installed."));
+        assert!(explicit_miss.contains("Currently loaded: hf:owner/repo-a/model-a.gguf."));
+        assert!(explicit_miss.contains("Available models: hf:owner/repo-a/model-a.gguf, hf:owner/repo-b/model-b.gguf."));
+
+        let multi_unloaded = format_model_not_found(
+            Some("local-model"),
+            None,
+            &[model_a.clone(), model_b.clone()],
+            false,
+        );
+        assert!(multi_unloaded.contains("Model 'local-model' not found: no model is currently loaded, and 2 models are available"));
+        assert!(multi_unloaded.contains("hf:owner/repo-a/model-a.gguf"));
+        assert!(multi_unloaded.contains("hf:owner/repo-b/model-b.gguf"));
+
+        let omitted_empty = format_model_not_found(None, None, &[], false);
+        assert!(omitted_empty.contains("No model specified and no models are loaded or available for inference."));
+
+        let named_empty = format_model_not_found(Some("local-model"), None, &[], false);
+        assert!(named_empty.contains("Model 'local-model' not found: no models are loaded or available for inference."));
     }
 }

@@ -268,10 +268,12 @@ impl<'a> QualificationView<'a> {
             .into_iter()
             .collect::<Vec<_>>();
         let map = hash.token_map.as_deref().unwrap_or(&[]);
+        let media_mask = zeros(Element::i32(), &[binding.rule.media_blocking])?;
         let rows = kernels
             .rows
             .call(charges, ngram_rows::Args {
                 tokens: &tokens,
+                media_mask: &media_mask,
                 multipliers: &u64_tensor(charges, &hash.multipliers, "ngram_rows", label)?,
                 sizes: &u64_tensor(charges, &hash.sizes, "ngram_rows", label)?,
                 offsets: &u64_tensor(charges, &hash.offsets, "ngram_rows", label)?,
@@ -381,6 +383,7 @@ impl<'a> QualificationView<'a> {
                 key_norm: &norm,
                 query_norm: &zeros(binding.norm, &[s * (1 - product), h])?,
                 form: &zeros(Element::i32(), &[0, product])?,
+                media_mask: &media_mask,
                 epsilon: EPSILON,
             })
             .map_err(|error| qualification_dynamic("ngram_gate", label, error))?
@@ -520,7 +523,27 @@ fn qualify_stream_binding(
             &label,
         )?;
     }
-    Ok(())
+    let ones = |extents: &[u64]| semantic_ones(charges, Element::f32(), extents, entry, &label);
+    let one_hot: Vec<f32> = (0..s).map(|at| if at == 0 { 1.0 } else { 0.0 }).collect();
+    let extracted = kernels
+        .extract
+        .call(charges, stream_collapse::Args {
+            hidden: &hidden,
+            pre: &semantic_f32(charges, &[1, s], &one_hot, entry, &label)?,
+        })
+        .map_err(|error| qualification_dynamic("stream_collapse", &label, error))?
+        .value;
+    require_f32_near(&extracted, &vec![1.0; h as usize], "stream_collapse", &label)?;
+    let joined = kernels
+        .join
+        .call(charges, stream_join::Args {
+            residual: &streams,
+            y: &ones(&[1, h])?,
+            inject: &ones(&[1, s])?,
+        })
+        .map_err(|error| qualification_dynamic("stream_join", &label, error))?
+        .value;
+    require_f32_near(&joined, &vec![2.0; (s * h) as usize], "stream_join", &label)
 }
 
 /// A Sinkhorn binding's entries, on one row of ones streams `[S, H]` with
@@ -596,7 +619,20 @@ fn qualify_sinkhorn_binding(
         })
         .map_err(|error| qualification_dynamic("stream_join", &label, error))?
         .value;
-    require_f32_near(&joined, &vec![s as f32 + 1.0; (s * h) as usize], "stream_join", &label)
+    require_f32_near(&joined, &vec![s as f32 + 1.0; (s * h) as usize], "stream_join", &label)?;
+    if previous == 0 {
+        let one_hot: Vec<f32> = (0..s).map(|at| if at == 0 { 1.0 } else { 0.0 }).collect();
+        let extracted = kernels
+            .extract
+            .call(charges, stream_collapse::Args {
+                hidden: &view(&streams, &[1, s, h], entry, &label)?,
+                pre: &semantic_f32(charges, &[1, s], &one_hot, entry, &label)?,
+            })
+            .map_err(|error| qualification_dynamic("stream_collapse", &label, error))?
+            .value;
+        require_f32_near(&extracted, &vec![1.0; h as usize], "stream_collapse", &label)?;
+    }
+    Ok(())
 }
 
 /// The widening of embedded rows into `streams` streams of `hidden`.

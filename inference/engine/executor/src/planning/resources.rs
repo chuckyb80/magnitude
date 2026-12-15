@@ -1124,6 +1124,18 @@ impl StateStorePlan {
         Some((find(false)?, find(true)?))
     }
 
+    /// The `(window_domain, block_domain)` IDs of target block `block`'s
+    /// source-0 indexer (`LayerRef::IndexKeys { block, part: 0 }`).
+    pub fn indexer_domain_ids(
+        &self,
+        block: u32,
+    ) -> Option<(HistoryDomainId, HistoryDomainId)> {
+        let layer = LayerRef::IndexKeys { block, part: 0 };
+        let window = self.produced_domain(layer, false)?.0;
+        let blocks = self.produced_domain(layer, true)?.0;
+        Some((HistoryDomainId(window), HistoryDomainId(blocks)))
+    }
+
     /// The domains of target block `block`'s pooled source `part`
     /// (`LayerRef::Pooled`), as `StateStore::produced_domains` binds them: the
     /// Window of its incomplete group (none at rate 1) and the Block of its
@@ -1474,6 +1486,11 @@ pub struct ResourcePlan {
     request_slot_bytes: u64,
     bytes: ResourceBytes,
     target_graph: NativeGraphCharge,
+    /// Target elastic prefill workspace arena required at this plan's pass
+    /// (`0` when covered by the shared startup workspace arena). Included in
+    /// [`Self::largest_single_allocation`] so `ExecutionPlanDraft::admit`
+    /// enforces the exact same single-allocation invariant as `MemoryBudget::fit`.
+    target_prefill_arena_bytes: u64,
     target_readout_graph: NativeGraphCharge,
     target_readout_chunk_graph: NativeGraphCharge,
     head_graph: Option<NativeGraphCharge>,
@@ -1528,10 +1545,10 @@ impl ResourcePlan {
     }
 
     /// Largest single device/upload allocation required by this resource plan's
-    /// workspace arenas (shared startup arena and standalone vision arena),
-    /// graph slots/regions, and state stores.
+    /// workspace arenas (shared startup arena, elastic target prefill arena,
+    /// and standalone vision arena), graph slots/regions, and state stores.
     pub fn largest_single_allocation(&self) -> Result<u64, String> {
-        let mut largest = self.arena_bytes();
+        let mut largest = self.arena_bytes().max(self.target_prefill_arena_bytes);
         if let Some(vision) = &self.vision_graph {
             largest = largest.max(vision.workspace_bytes);
         }
@@ -1739,6 +1756,7 @@ impl ResourcePlan {
                 scratch: 0,
             },
             target_graph: empty_graph.clone(),
+            target_prefill_arena_bytes: 0,
             target_readout_graph: empty_graph.clone(),
             target_readout_chunk_graph: empty_graph.clone(),
             head_graph: None,
@@ -1876,7 +1894,7 @@ impl StateResourcePlan {
         )
         .opening(1);
         let opening_history = crate::memory::ledger::LoadShape::of_states(target_state, head_state)
-            .state_bytes(opening_rows);
+            .history_state_bytes(opening_rows);
         let history_slabs = opening_history.max(initial_history);
         if target_state.recurrent_granule.is_some() {
             target_state
@@ -1897,6 +1915,25 @@ impl StateResourcePlan {
 
     pub fn head_state(&self) -> Option<&StateStorePlan> {
         self.head_state.as_ref()
+    }
+
+    /// Unsharded rank-0 workload state bytes owned by `head_state` (speculative
+    /// drafter KV/state), returning `0` when no head state store exists.
+    pub fn head_workload_state_bytes(&self) -> Result<u64, String> {
+        let Some(head) = self.head_state.as_ref() else {
+            return Ok(0);
+        };
+        let fit_depth = self.definition.decoder.context_limit;
+        let conversations = self.limits.conversations.get() as u64;
+        let slabs = crate::memory::ledger::StoreShape::of(head)
+            .history_state_bytes(conversations, fit_depth)
+            .map_err(|error| error.to_string())?;
+        let tables = head.table_bytes()?;
+        let bytes = head
+            .slab_charge(slabs)?
+            .checked_add(tables)
+            .ok_or_else(|| "head workload state bytes overflow".to_owned())?;
+        Ok(bytes.min(self.capacity.workload_state_bytes))
     }
 
     /// Clamp `target_state.bank_capacity` element-wise down to `min_capacity`
@@ -2305,7 +2342,7 @@ impl ResourcePlanner {
         let mut workload_history_slabs = 0u64;
         for store in std::iter::once(&target_state).chain(head_state.as_ref()) {
             let slabs = crate::memory::ledger::StoreShape::of(store)
-                .state_bytes(conversations, fit_depth)
+                .history_state_bytes(conversations, fit_depth)
                 .map_err(|error| error.to_string())?;
             workload_history_slabs = workload_history_slabs.checked_add(slabs).ok_or("state fit charge overflows")?;
         }
@@ -2425,6 +2462,45 @@ impl ResourcePlanner {
         ))
     }
 
+    /// `((workload_state_bytes, startup_state_bytes), largest_single_allocation)`
+    /// for pre-derived state layouts at `context_limit`, avoiding
+    /// `ModelDefinition` cloning and `ModelStateLayout::derive`.
+    pub(crate) fn state_bytes_and_largest_allocation_from_layout(
+        target_history: &[HistoryDomainLayout],
+        target_recurrent: &[ComponentSpec],
+        head_history: &[HistoryDomainLayout],
+        context_limit: u64,
+        method: PlannedMethod,
+        limits: ResourceLimits,
+        capacity_bytes: ResourceCapacity,
+        seeded_banks: Option<(u64, u32)>,
+    ) -> Result<((u64, u64), u64), String> {
+        let planned = Self::plan_state_from_layout(
+            target_history.to_vec(),
+            target_recurrent.to_vec(),
+            head_history.to_vec(),
+            context_limit,
+            method,
+            limits,
+            capacity_bytes,
+            seeded_banks,
+        )?;
+        let target_largest = planned.target_state.largest_single_allocation()?;
+        let head_largest = planned
+            .head_state
+            .as_ref()
+            .map(StateStorePlan::largest_single_allocation)
+            .transpose()?
+            .unwrap_or(0);
+        Ok((
+            (
+                planned.capacity.workload_state_bytes,
+                startup_state_bytes(planned.history_bytes, planned.recurrent_banks_bytes)?,
+            ),
+            target_largest.max(head_largest),
+        ))
+    }
+
     /// `(workload_state_bytes, startup_state_bytes)` for pre-derived state
     /// layouts at `context_limit`, avoiding `ModelDefinition` cloning and
     /// `ModelStateLayout::derive`.
@@ -2438,20 +2514,17 @@ impl ResourcePlanner {
         capacity_bytes: ResourceCapacity,
         seeded_banks: Option<(u64, u32)>,
     ) -> Result<(u64, u64), String> {
-        let planned = Self::plan_state_from_layout(
-            target_history.to_vec(),
-            target_recurrent.to_vec(),
-            head_history.to_vec(),
+        let (bytes, _) = Self::state_bytes_and_largest_allocation_from_layout(
+            target_history,
+            target_recurrent,
+            head_history,
             context_limit,
             method,
             limits,
             capacity_bytes,
             seeded_banks,
         )?;
-        Ok((
-            planned.capacity.workload_state_bytes,
-            startup_state_bytes(planned.history_bytes, planned.recurrent_banks_bytes)?,
-        ))
+        Ok(bytes)
     }
 
     /// Incremental device pool-block bytes demanded by a single sequence
@@ -2624,6 +2697,14 @@ impl ResourcePlanner {
                 workspace(state_graphs.family()),
             );
         }
+        let covered_workspace = if target_graph.workspace_bytes > 0 {
+            arena_bytes(&charges).max(target_graph.workspace_bytes)
+        } else {
+            0
+        };
+        let target_places = load.expert_bank().map_or(1, |bank| bank.pass.get());
+        let target_prefill_arena_bytes =
+            target_graphs.prefill_arena_bytes_beyond(target_places, covered_workspace);
         ResourcePlan {
             domain_capacity_bytes: state.capacity_bytes.domain_bytes,
             capacity: state.capacity,
@@ -2633,6 +2714,7 @@ impl ResourcePlanner {
             request_slot_bytes: state.request_slot_bytes,
             bytes,
             target_graph,
+            target_prefill_arena_bytes,
             target_readout_graph,
             target_readout_chunk_graph,
             head_graph,
@@ -2676,6 +2758,7 @@ impl ResourcePlanner {
             request_slot_bytes: state.request_slot_bytes,
             bytes,
             target_graph: empty.clone(),
+            target_prefill_arena_bytes: 0,
             target_readout_graph: empty.clone(),
             target_readout_chunk_graph: empty.clone(),
             head_graph: None,
@@ -3035,19 +3118,22 @@ mod slab_plan_tests {
         assert_eq!(plan.slab_charge(4 * granule).unwrap(), 2 * (3 * GRANULE + (1 << 20)));
 
         let history_depth = u64::from(plan.domains[0].slab_rows) + 1;
-        let slabs = |conversations| {
-            crate::memory::ledger::StoreShape::of(&plan)
-                .state_bytes(conversations, history_depth)
+        let shape = crate::memory::ledger::StoreShape::of(&plan);
+        let history_slabs = |conversations| {
+            shape
+                .history_state_bytes(conversations, history_depth)
                 .unwrap()
         };
-        assert_eq!(slabs(1), 2 * granule);
+        assert_eq!(history_slabs(1), 2 * granule);
+        // `StoreShape::state_bytes` includes recurrent bank slabs alongside history slabs.
+        assert_eq!(shape.recurrent_state_bytes(1, history_depth), granule);
+        assert_eq!(shape.state_bytes(1, history_depth).unwrap(), 3 * granule);
         // Each conversation's rows in pages of its own, slabs over them all.
         let page = u64::from(plan.domains[0].page_rows);
         let slab = u64::from(plan.domains[0].slab_rows);
-        assert_eq!(
-            slabs(3),
-            (3 * history_depth.div_ceil(page) * page).div_ceil(slab) * granule
-        );
+        let expected_3_history = (3 * history_depth.div_ceil(page) * page).div_ceil(slab) * granule;
+        assert_eq!(history_slabs(3), expected_3_history);
+        assert_eq!(shape.state_bytes(3, history_depth).unwrap(), expected_3_history + granule);
         assert_eq!(
             plan.bank_bytes_at_count(5).unwrap(),
             banks.address_table_bytes + 2 * granule
@@ -3349,6 +3435,7 @@ mod slab_plan_tests {
             allocations: seismic::NativeAllocations {
                 least: 0,
                 granularity: 2 << 20,
+                max_allocation: u64::MAX,
             },
         };
         for (label, recurrent) in [
@@ -3387,7 +3474,7 @@ mod slab_plan_tests {
             )
             .opening(1);
             let unrounded_history = shape
-                .state_bytes(warmup_rows)
+                .history_state_bytes(warmup_rows)
                 .max(ts.startup_history_slab_bytes().unwrap());
             let initial_banks = ts.startup_bank_slab_bytes().unwrap();
             let expected_slot = if ts.recurrent_granule.is_some() {
@@ -3472,6 +3559,7 @@ mod slab_plan_tests {
                 scratch: 0,
             },
             target_graph,
+            target_prefill_arena_bytes: 0,
             target_readout_graph: empty_graph.clone(),
             target_readout_chunk_graph: empty_graph.clone(),
             head_graph: None,
@@ -3886,6 +3974,7 @@ mod slab_plan_tests {
                     scratch: workspace_bytes + charge.committed_bytes,
                 },
                 target_graph: charge.clone(),
+                target_prefill_arena_bytes: 0,
                 target_readout_graph: empty.clone(),
                 target_readout_chunk_graph: empty.clone(),
                 head_graph: None,

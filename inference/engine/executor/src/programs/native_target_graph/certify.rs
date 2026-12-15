@@ -376,12 +376,18 @@ fn checked_block_attn_res_family(
         block_map.push(idx);
     }
     let prefill_arena = crate::planning::ByPass::of(pass, |_| Ok::<_, GraphError>(0u64))?;
+    let group_largest_allocation = crate::planning::ByPass::of(pass, |places| {
+        group_rows
+            .group_largest_allocation(&[], places.get())
+            .map_err(GraphError::from)
+    })?;
     Ok(CheckedTargetFamily {
         resources,
         sealed: PlannedSealedGraphs::default(),
         upload_regions: vec![upload_bytes.max(1)],
         graphs: LaunchGraphs::default(),
         group_demand,
+        group_largest_allocation,
         prefill_arena,
         census: TargetFamilySizingCensus {
             entry_calls,
@@ -501,6 +507,12 @@ pub(crate) struct CheckedTargetFamily {
     /// granted when a group opens: at the places each pass size merges, up to
     /// the plan's chain places.
     pub group_demand: crate::planning::ByPass<crate::memory::ClaimDemand>,
+    /// Largest single contiguous buffer allocation required by `GroupBuffers`
+    /// at `pass` after chunking multi-place row buffers by `max_allocation`
+    /// (maximum of any 1-place slice of a chunkable row buffer, per-place
+    /// operand carries, and unchunkable pass buffers `merged.experts` /
+    /// `merged.table`).
+    pub group_largest_allocation: crate::planning::ByPass<u64>,
     /// Elastic prefill workspace arena bytes (`prefill_arena_bytes`) allocated
     /// as a single `NativeExecutionArena` when a prompt group of `pass` places
     /// opens (`BoundTargetGraphs::prefill_arena`).
@@ -529,6 +541,7 @@ impl CheckedTargetFamily {
             upload_regions: self.upload_regions.clone(),
             graphs: self.graphs.clone(),
             group_demand: self.group_demand.clone(),
+            group_largest_allocation: self.group_largest_allocation.clone(),
             prefill_arena: self.prefill_arena.clone(),
             census: self.census.clone(),
             cache: Arc::clone(&self.cache),
@@ -1092,7 +1105,7 @@ struct RunTask {
     slot_idx: usize,
     block_index: usize,
     of_untapped: bool,
-    regime_idx: usize,
+    rows: Vec<u64>,
     listed: bool,
     scored: bool,
     stage: RunStage,
@@ -1161,7 +1174,7 @@ fn certify_run_task<L: Certified>(
     let slot = ctx.plan.blocks()[index];
     let paired = paired_block(&ctx.geometry.blocks[index]).map_err(|error| error.to_string())?;
     let keeps = paired.keeps();
-    let regime_rows = &ctx.regimes[task.regime_idx];
+    let regime_rows = &task.rows;
     let empty_listings = BlockListings::default();
     let listings = if task.listed {
         &prefill_listings[task.slot_idx]
@@ -1223,7 +1236,7 @@ fn certify_run_task<L: Certified>(
     .map_err(|error| error.context(format!("target block {index}")))?;
     Ok((
         task.slot_idx,
-        class_topology(drafted),
+        ctx.outline.block_topology(index, drafted),
         CertifiedBlockGraph { layout, owned, axes },
         Included::PerRow(per_row),
     ))
@@ -1251,7 +1264,7 @@ fn collect_run_tasks(
         };
         let scores = slot_scores(slot);
         let is_attention = matches!(slot.mixer(), crate::MixerProgramSlot::Attention(_));
-        for (regime_idx, regime_rows) in ctx.regimes.iter().enumerate() {
+        for regime_rows in ctx.regimes {
             let largest = *regime_rows.last().expect("a regime holds a row class");
             let is_decode = crate::operators::attention::graph::decodes(largest);
             let stages = served.sealed_stages(largest);
@@ -1268,17 +1281,25 @@ fn collect_run_tasks(
                     continue;
                 }
                 for &stage in stages.iter().filter(|&&stage| (stage == RunStage::Combine) == group) {
-                    tasks.push(RunTask {
-                        slot_idx,
-                        block_index: index,
-                        of_untapped,
-                        regime_idx,
-                        listed,
-                        scored,
-                        stage,
-                        largest,
-                        is_attention,
-                    });
+                    let mut by_tile: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+                    for &rows in regime_rows {
+                        let tag = ctx.outline.tile_tag(index, rows, scored, Stage::Run(stage));
+                        by_tile.entry(tag).or_default().push(rows);
+                    }
+                    for rows in by_tile.into_values() {
+                        let largest = *rows.last().expect("a tiled regime holds a row class");
+                        tasks.push(RunTask {
+                            slot_idx,
+                            block_index: index,
+                            of_untapped,
+                            rows,
+                            listed,
+                            scored,
+                            stage,
+                            largest,
+                            is_attention,
+                        });
+                    }
                 }
             }
         }
@@ -1508,6 +1529,9 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
                 .checked_plus(crate::memory::ClaimDemand { device: arena, ..Default::default() })
                 .ok_or_else(|| "group bytes overflow".to_owned())
         })?;
+        let group_largest_allocation = crate::planning::ByPass::of(held_pass, |pass| {
+            core.group.group_largest_allocation(&core.served, pass.get())
+        })?;
         let mut census = TargetFamilySizingCensus::default();
         let mut launch_ids: Vec<usize> = Vec::with_capacity(core.distinct_blocks.len());
         let mut group_ids: Vec<usize> = Vec::with_capacity(core.distinct_blocks.len());
@@ -1610,6 +1634,7 @@ impl<L: Certified + Send + Sync> FamilyLayouts<L> {
             upload_regions: core.upload_regions,
             graphs: core.graphs,
             group_demand,
+            group_largest_allocation,
             prefill_arena,
             census,
             cache,
@@ -2472,7 +2497,13 @@ impl TargetFamilyComposition {
                         if count == 0 {
                             continue;
                         }
-                        let topology = (form, listed, scored, run_stage, 0);
+                        let topology = (
+                            form,
+                            listed,
+                            scored,
+                            run_stage,
+                            outline.tile_tag(index, rows, scored, run_stage),
+                        );
                         let certified = lookup(block_holder, topology, index, false)?;
                         let count_usize = usize::try_from(count)
                             .map_err(|_| GraphError::from("planned graph count overflows"))?;
@@ -2597,8 +2628,10 @@ impl TargetFamilyComposition {
                                 .flat_map(|(ul, ug)| ul.iter().chain(ug.iter()));
                             block_iter
                                 .chain(untapped_iter)
-                                .filter(|(&(f, _, _, of, _), _)| {
-                                    f == form && matches!(of, Stage::Run(of) if of.place() == stage)
+                                .filter(|(&(f, _, scored, of, tag), _)| {
+                                    f == form
+                                        && matches!(of, Stage::Run(of) if of.place() == stage)
+                                        && tag == outline.tile_tag(index, rows, scored, of)
                                 })
                                 .map(|(_, (graph, _))| upload(&graph.layout))
                                 .max()
@@ -2758,7 +2791,14 @@ impl TargetFamilyComposition {
                     if !direct_launch {
                         for &stage in g.served.sealed_stages(rows) {
                             let axes = stage_axes.of(g.first, form, stage);
-                            let topo = (form, listed > 0 && axes.listed, scored && axes.segments, Stage::Run(stage), 0);
+                            let scored_flag = scored && axes.segments;
+                            let topo = (
+                                form,
+                                listed > 0 && axes.listed,
+                                scored_flag,
+                                Stage::Run(stage),
+                                outline.tile_tag(g.first, rows, scored_flag, Stage::Run(stage)),
+                            );
                             let id = graphed_ids[&Graphed::Block(g.first, topo)];
                             runs[id as usize] += g.count;
                             if has_untapped_graph(g.u_holder.is_some(), rows, untapped_rows) {
@@ -2902,7 +2942,7 @@ fn verify_composition_against_enumeration<L: Certified>(
             false => Some(Holder::Block(outline.first_of_shape(index))),
         };
         holder
-            .and_then(|holder| by_holder.get(&(holder, class_topology(class))).copied())
+            .and_then(|holder| by_holder.get(&(holder, outline.block_topology(index, class))).copied())
             .ok_or_else(|| {
                 GraphError::from(format!(
                     "target graph class {class:?} of block {index} (untapped: {of_untapped}) has no certified layout"
@@ -3075,7 +3115,7 @@ fn verify_composition_against_enumeration<L: Certified>(
         .copied()
         .chain(enumeration.sharing.iter().map(|&(index, class, _)| (index, class)))
     {
-        let id = intern(Graphed::Block(outline.first_of_shape(index), class_topology(staged)));
+        let id = intern(Graphed::Block(outline.first_of_shape(index), outline.block_topology(index, staged)));
         if let Stage::Once(once) = staged.1 {
             once_staged.push((id, once, staged.0.0));
         }
@@ -3087,7 +3127,7 @@ fn verify_composition_against_enumeration<L: Certified>(
         .copied()
         .chain(enumeration.untapped_sharing.iter().map(|&(index, class, _)| (index, class)))
     {
-        let topology = class_topology(staged);
+        let topology = outline.block_topology(index, staged);
         let graphed = match untapped_holders[index].expect("an untapped graph is a tapped block's") {
             Holder::Block(block) => Graphed::Block(outline.first_of_shape(block), topology),
             Holder::Untapped(first) => Graphed::Untapped(first, topology),

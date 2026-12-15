@@ -210,6 +210,16 @@ pub(super) fn watch(
                 })
             }
         }),
+        Box::new({
+            let shared = shared.clone();
+            move || {
+                if shared.life.ended().is_some() {
+                    return None;
+                }
+                let (token, summary) = shared.transport.prefill_wait_progress()?;
+                Some(Progress { token, summary })
+            }
+        }),
     ];
     let parked = {
         let shared = shared.clone();
@@ -308,7 +318,7 @@ impl Shared {
     pub(super) fn end_serving(&self, reason: String) {
         self.transport.end_serving(reason.clone());
         self.life.end(reason);
-        self.resizing.wake();
+        self.resizing.close();
         self.events().notify();
         self.telemetry.shadow_events().notify();
     }
@@ -320,7 +330,7 @@ impl Shared {
     pub(super) fn stop_serving(&self) {
         self.life.stop();
         self.transport.end_serving("watcher stopped".into());
-        self.resizing.wake();
+        self.resizing.close();
         self.events().notify();
         self.telemetry.shadow_events().notify();
     }

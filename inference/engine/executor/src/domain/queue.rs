@@ -730,6 +730,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     pub fn conclude_chain(&mut self) -> Result<(), DomainError> {
         let experts = self.measures.as_ref().and_then(|measures| measures.experts.as_ref());
         let concluded = self.queue.conclude(&mut self.requests, experts, self.family.expert_bank());
+        self.sync_queue_pinned();
+        self.sync_protected_steps();
         concluded.and_then(|()| self.close_group())
     }
 
@@ -794,11 +796,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         match OwnedChainAdvance::begin(first) {
             Ok(joined) => {
                 self.queue = Queue::Chain(HeldChain { holder: request, joined: Joined::Here(joined), steps });
+                self.sync_queue_pinned();
                 Ok(())
             }
             Err((first, error)) => {
                 // The queued chunks follow its rows: they go first.
                 self.queue = Queue::Opening(steps);
+                self.sync_queue_pinned();
                 let concluded = self.conclude_chain();
                 self.put_target_state(request, first.abort());
                 concluded.and(Err(DomainError::from(error)))
@@ -1066,6 +1070,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             started,
             epoch,
         )?);
+        self.sync_queue_pinned();
         Ok(())
     }
 
@@ -1097,7 +1102,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // decode pipelining keeps `self.quiet()` perpetually `None` and traps
         // gigabytes of prompt-group buffers for the entire decode.
         if matches!(behind, Behind::Continuation { .. })
-            && (self.group_class.is_some() || (self.wants_idle_class_gap && self.idle_class.bytes() > 0))
+            && (self.group_class.is_some() || (self.wants_idle_class_gap.get() && self.idle_class.bytes() > 0))
         {
             return Ok(None);
         }
@@ -1111,7 +1116,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         {
             return Ok(None);
         }
-        Ok(match behind {
+        let queued = match behind {
             Behind::Nothing | Behind::Chain { .. } => None,
             // A launch's forwards chain all or none (`requirements`).
             Behind::Continuation { operations } if operations.iter().any(|operation| operation.chain().is_some()) => {
@@ -1130,7 +1135,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     .map(|selected| (operations, TokenSource::Selected(selected)))
             }
             Behind::NextChunk { operations } => Some((operations, TokenSource::Host)),
-        })
+        };
+        // Never pipeline a step whose summed target forward rows require an
+        // elastic `prefill_arena` that is not already committed in `group_class`
+        // (e.g. concurrent multi-request batches crossing `VERIFY_ROWS` after
+        // `IdleClass` detached): break the pipeline for one flight boundary so
+        // `open_group` runs at a quiet gap and backs the required arena first.
+        Ok(queued.filter(|(queued_ops, _)| self.committed_group_covers_prefill_arena(queued_ops)))
     }
 
     #[cfg(test)]
@@ -1145,10 +1156,12 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
 
     /// Whether a plain pipelined decode continuation should pause so the next
     /// launch returns to [`ExecutorDomain::front_pass`]: only on a fronting
-    /// load (`head_store.is_some()`) once [`TwoRowPricing`] wants a non-plain
-    /// pass or a backed-off plain-streak verify re-probe is due.
-    fn plain_continuation_blocked(&self, requests: usize) -> Result<bool, DomainError> {
-        if self.head_store.is_none() {
+    /// load (`self.fronts()`) once [`TwoRowPricing`] wants a non-plain
+    /// pass or a backed-off plain-streak verify re-probe is due. Non-fronting
+    /// loads (e.g. DFlash or adaptive non-fronting MTP) are driven by
+    /// `DraftController` and must keep plain continuations pipelined.
+    pub(super) fn plain_continuation_blocked(&self, requests: usize) -> Result<bool, DomainError> {
+        if !self.fronts() || self.head_store.is_none() || self.drafter_is_runtime_yielded() {
             return Ok(false);
         }
         match self.two_row_pricing()? {
@@ -1319,6 +1332,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         }
         if !steps.is_empty() {
             self.queue = Queue::Opening(steps);
+            self.sync_queue_pinned();
         }
         outcome
     }
@@ -1529,6 +1543,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             .queue
             .pop_front()
             .expect("invariant violated: a claimable queued step is absent");
+        self.sync_queue_pinned();
         let mut sources = (0..flight.requests.len()).map(|_| Source::Unclaimed).collect::<Vec<_>>();
         // Of a chained decode, each claimed slot's head advance attaches to
         // its request's accepted head state; the closing chunk's follows the
@@ -1837,10 +1852,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// feeds. The predecessor's service ended at `completed`, its results
     /// read: the queued step's selections are known, and its service runs
     /// from then on.
-    pub(super) fn predecessor_selected(&mut self, flight: u64, selected: &[(Selected, Option<Guess>)], completed: Instant) {
+    pub(super) fn predecessor_selected(&mut self, flight: u64, selected: &[(Selected, Option<Guess>)], completed: Instant) -> bool {
         if let Some(step) = self.queue.steps_mut().find(|step| step.predecessor == flight) {
             step.selected = Some(selected.to_vec());
             step.flight.runnable = completed;
+            true
+        } else {
+            false
         }
     }
 }

@@ -236,6 +236,7 @@ impl Os {
                 },
             },
             evicted_anon: 0,
+            swap_used: 0,
             own_reclaimed: self.reports_reclaimed.then_some(seismic::OwnReclaimed {
                 bytes: self.swapped - self.unreported,
                 stored: if self.reports_stored { self.own_stored } else { 0 },
@@ -248,7 +249,10 @@ impl Os {
             }),
             harm: self.counts_own.then_some(seismic::Harm { machine: snapshot.machine, own: snapshot.own }),
             pressure: self.reports_pressure.then_some(self.pressure),
+            psi_stall_us: None,
             lag: self.lag,
+            user_reserve: 0,
+            user_cap: None,
         }
     }
 }
@@ -300,8 +304,8 @@ impl Machine {
         let clock = now.clone();
         let scope = Ledgers::scripted(move || *clock.lock().expect("the clock"));
         let ledger = scope.ledger(seismic::StoreIdentity::HostRam, super::tests::shape());
-        let pool = ledger.pool_block(PoolClass::Records, std::num::NonZeroU64::new(GRANULE).unwrap()).blocks;
-        let state = ledger.pool_block(PoolClass::State, std::num::NonZeroU64::new(GRANULE).unwrap()).blocks;
+        let pool = ledger.pool_block(PoolClass::PRIMARY_RECORDS, std::num::NonZeroU64::new(GRANULE).unwrap()).blocks;
+        let state = ledger.pool_block(PoolClass::HistoryState, std::num::NonZeroU64::new(GRANULE).unwrap()).blocks;
         let wiring = match os.wired {
             Some(_) => Wiring::Wired,
             None => Wiring::Pageable,
@@ -654,7 +658,7 @@ fn wired_stays_under_the_ceiling() {
     os.wired = Some((40 * GB, 6 * GB));
     os.hot = 4 * GB;
     let mut machine = filled(os, 0);
-    let reserve = 0u64;
+    let reserve = 64 * MB;
     let cushion = GRANULE;
     for _ in 0..10 {
         machine.step(300);
@@ -824,24 +828,29 @@ fn without_harm_growth_is_bounded_by_the_supply_alone() {
     assert!(machine.ledger.shortage(&std::collections::BTreeSet::new()).is_none() && machine.ledger.standing().is_none(), "nothing stands");
 }
 
-/// Where the host gives no feedback of any kind (no harm and no pressure
-/// level: Linux without PSI, in a cgroup shared with other processes), clean
-/// cache is no supply: growth into it would go unobserved. Beside the load's
-/// 20 GB the bank takes the 7 GB free above the target and holds it, the 4 GB
-/// of clean cache left to others.
+/// Issue #418: in a shared Linux cgroup without PSI (`harm: None`,
+/// `pressure: None`), clean unmapped file cache (`clean_cache`) remains supply
+/// rather than collapsing to 0 (so freshly read GGUF page cache never starves
+/// loads or host tiers), while anonymous `cold_reclaimable` remains excluded
+/// (`cold_supply == 0`) because others' refaults cannot be isolated.
 #[test]
-fn without_harm_and_pressure_clean_cache_is_no_supply() {
+fn shared_cgroup_without_psi_retains_clean_cache_supply_while_excluding_cold() {
     let mut os = Os::new();
     (os.counts_own, os.reports_pressure) = (false, false);
     let mut machine = Machine::load(os, 20 * GB, 0);
     machine.step(100);
-    assert_eq!(machine.ledger.estimate().supply(), 7 * GB as i64, "free above the target alone");
-    assert_eq!(machine.bank_bytes(), 7 * GB, "the bank takes the supply at once");
+    // 7 GB free above target + 4 GB clean file cache = 11 GB (8 GB cold excluded).
+    assert_eq!(
+        machine.ledger.estimate().supply(),
+        11 * GB as i64,
+        "free above target plus clean file cache, excluding cold_reclaimable"
+    );
+    assert_eq!(machine.bank_bytes(), 11 * GB, "the bank uses clean cache supply");
     let grown = machine.resizes;
     for _ in 0..10 {
         machine.step(300);
     }
-    assert_eq!((machine.bank_bytes(), machine.resizes), (7 * GB, grown), "the bank holds");
+    assert_eq!((machine.bank_bytes(), machine.resizes), (11 * GB, grown), "the bank holds");
 }
 
 /// Others' wired bytes and the wired ceiling's grant at `machine`'s latest
@@ -862,7 +871,7 @@ fn wired(machine: &Machine) -> (Option<u64>, Option<u64>) {
 /// (with `wired_rise` applied to growth targets rather than baked into `grant`).
 #[test]
 fn only_wired_memory_is_the_processs_in_the_wire_count() {
-    let reserve = 0u64;
+    let reserve = 64 * MB;
     let mut os = Os::new();
     os.wired = Some((40 * GB, 6 * GB));
     os.hot = 4 * GB;
@@ -975,7 +984,7 @@ fn an_exact_count_leaves_no_bytes_unobserved_but_an_accounting_error() {
 /// snapshot.
 #[test]
 fn a_wire_count_short_of_the_processs_is_a_shortfall() {
-    let reserve = 0u64;
+    let reserve = 64 * MB;
     let mut os = Os::new();
     os.wired = Some((40 * GB, 0));
     let mut machine = Machine::load(os, 20 * GB, 0);
@@ -1003,7 +1012,7 @@ fn a_wire_count_short_of_the_processs_is_a_shortfall() {
 /// idle for 3 s.
 #[test]
 fn an_idle_span_past_the_residency_lapse_moves_nothing() {
-    let reserve = 0u64;
+    let reserve = 64 * MB;
     let mut os = Os::new();
     os.wired = Some((40 * GB, 6 * GB));
     os.hot = 4 * GB;
@@ -1198,16 +1207,16 @@ fn macos_desktop_load_and_background_app_dynamics() {
     let at = machine.at();
     machine.os.grow(at, 13 * GB, Wiring::Wired);
 
-    // Wired Metal elastic bank is unreclaimable host RAM: it must NOT wire into
-    // `cold_reclaimable` when immediate supply (12 GB) is already consumed by
-    // the 13 GB committed load.
+    // Wired Metal elastic bank grows cleanly into reconciled in-RAM
+    // `cold_reclaimable` (idle inactive desktop pages, zero swap) under `Normal`
+    // pressure while preserving `pinned_reserve` (#614).
     for _ in 0..5 {
         machine.step(SNAPSHOT_MS);
     }
-    assert_eq!(
-        machine.bank_bytes(),
-        0,
-        "wired Metal bank must not grow into cold_reclaimable when immediate supply is exhausted"
+    let bank_with_cold = machine.bank_bytes();
+    assert!(
+        bank_with_cold >= 6 * GB && bank_with_cold <= 9 * GB,
+        "wired Metal bank grows cleanly into reconciled in-RAM cold_reclaimable under Normal pressure (got {bank_with_cold})"
     );
 
     // Background Electron/Safari lazy decompressions (20 MB/s) + single 160 MB spike + 4 GB exit wakeup!
@@ -1337,7 +1346,7 @@ fn windows_level_triggered_pressure_yields_smoothly_until_relief() {
 
 /// A store with paging (such as `HostRam` on a dedicated GPU) may hold
 /// non-pooled cache (`GraphSlots`, `Drafter`, `Vision`) without ever opening
-/// a granule pool (`PoolClass::State` or `PoolClass::Records`). Readings must
+/// a granule pool (`PoolClass::HistoryState` or `PoolClass::Records`). Readings must
 /// not panic in `State::unit()`, and OS pressure events must lower `cap` by
 /// the largest non-pooled cache entry and relieve it cleanly.
 #[test]
@@ -1582,4 +1591,132 @@ fn early_flush_under_growth_lag_holds_without_double_spending() {
     assert_eq!(settled.import_room(), 512 * MB);
 
     drop(granule);
+}
+
+/// Regression for Issue #614 (macOS/Metal):
+/// 1. When Metal's `MTLResidencySet` fails to wire or lapses on reading #1
+///    (`ceiling.wired < wired_own` before `wired_others` has ever been `Some`),
+///    `others_wired` must fall back to `0` (never `ceiling.wired` itself, which
+///    counts our own GPU-wired allocations as external and halves `wired_grant`
+///    to `(limit - reserve) / 2`, capping experts at ~40–49%).
+/// 2. Unwired/lapsed bytes (`unwired = wired_own - ceiling.wired`) are
+///    physically pageable in XNU:
+///    - XNU compressing them (`task_vm_info.compressed > 0`) must be credited
+///      to `nonresident` instead of being clamped to `0` by `visible.wired`;
+///    - Our own unwired pages sitting in XNU's `inactive_count` (inflating
+///      `cold_reclaimable`) must be bounded by physical RAM conservation
+///      (`immediate_used - resident`) in both `State::cold_supply` and
+///      `Estimate::reconcile_host_physical_free`, preventing spurious
+///      `accounting_violations` and `"Allocation and resident usage could not
+///      be reconciled."` in `magnitude hardware`.
+/// 3. Genuine accounting errors (`resident > immediate_used`, or `unobserved`
+///    while fully wired) still trip `accounting_violations`.
+#[test]
+fn issue_614_macos_unwired_residency_reconciles_cold_compression_and_wired_grant() {
+    let total = 48 * GB;
+    let wired_limit = 37 * GB;
+    let reclaim_band = 512 * MB;
+
+    let scope = super::Ledgers::new();
+    let ledger = scope.ledger(seismic::StoreIdentity::HostRam, Arc::new(super::LoadShape { stores: Vec::new() }));
+
+    // Reading 1: process already holds 23 GiB charged as `Wiring::Wired`,
+    // while IOGPU reports only 17 GiB wired (`unwired = 6 GiB` on the very
+    // first reading, so `wired_others` is `None`!), immediate free+clean is
+    // 23 GiB (`immediate_used = 25 GiB`), and XNU's `inactive_count` inflates
+    // `cold_reclaimable` to 4 GiB (overlap with our unwired pages: raw supply
+    // = 27 GiB -> raw used = 21 GiB < resident = 23 GiB!).
+    let host_sample = |at: Instant, free: u64, cold_reclaimable: u64, iogpu_wired: u64, own_compressed: u64| seismic::HostSample {
+        at,
+        page_bytes: 16 * 1024,
+        total,
+        supply: seismic::Supply {
+            free_beyond_target: free as i64,
+            clean_cache: 0,
+            cold_reclaimable,
+        },
+        reclaim_band,
+        counted: seismic::Counted { at, lag: Duration::from_secs(1) },
+        cold: seismic::ColdPages { machine: cold_reclaimable.saturating_mul(2), own: None },
+        evicted_anon: 0,
+        swap_used: 0,
+        own_reclaimed: Some(seismic::OwnReclaimed {
+            bytes: own_compressed,
+            stored: own_compressed / 4,
+            exact: true,
+        }),
+        wired: Some(seismic::WiredFigures {
+            limit: seismic::WiredLimit::Set(wired_limit),
+            wire_count: iogpu_wired,
+            at,
+        }),
+        harm: Some(seismic::Harm { machine: 0, own: 0 }),
+        pressure: Some(seismic::PressureLevel::Normal),
+        psi_stall_us: None,
+        lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+        user_reserve: 0,
+        user_cap: None,
+    };
+
+    // Seed 23 GiB of wired allocations via the device's own entry before the
+    // first reading so reading #1 hits `ceiling.wired < wired_own` with
+    // `wired_others == None`.
+    let own_entry = seismic::memory::Store::own(&ledger);
+    ledger
+        .change(|_| own_entry.take(&own_entry.change(), 23 * GB, seismic::memory::Wiring::Wired))
+        .expect("own entry admits 23 GiB before first reading");
+
+    let t1 = Instant::now();
+    let s1 = host_sample(t1, 23 * GB, 4 * GB, 17 * GB, 0);
+    let est1 = ledger.read(
+        ledger.sampled(t1),
+        crate::memory::supply::Reading::unified(&s1, wired_limit),
+    );
+    assert_eq!(est1.unwired_shortfall(), 6 * GB);
+    assert_eq!(est1.unwired_readings(), 1);
+    assert_eq!(
+        est1.accounting_violations(),
+        0,
+        "own unwired pages in inactive_count must not fire accounting_violations"
+    );
+    assert_eq!(est1.unobserved_resident(), 0);
+    assert_eq!(est1.budget(), wired_limit - reclaim_band, "wired_grant must not subtract ceiling.wired as others_wired");
+    let hw_free1 = est1.reconcile_host_physical_free(&s1, total);
+    assert!(
+        total - hw_free1 >= 23 * GB,
+        "reconciled hardware used ({}) must be >= resident (23 GiB) so hardware view reconciles",
+        total - hw_free1
+    );
+
+    // Reading 2: XNU compresses 1.5 GiB of our 6 GiB unwired Metal pages
+    // (`own_reclaimed.bytes = 1.5 GiB`), freeing 1.5 GiB in `free` (`24.5 GiB`
+    // immediate free -> `immediate_used = 23.5 GiB`), plus 4 GiB cold.
+    let t2 = t1 + Duration::from_secs(2);
+    let s2 = host_sample(t2, 24 * GB + 512 * MB, 4 * GB, 17 * GB, GB + 512 * MB);
+    let est2 = ledger.read(
+        ledger.sampled(t2),
+        crate::memory::supply::Reading::unified(&s2, wired_limit),
+    );
+    assert_eq!(
+        est2.nonresident(),
+        GB + 512 * MB,
+        "compressed unwired Metal pages must be credited to nonresident instead of clamped to 0"
+    );
+    assert_eq!(est2.accounting_violations(), 0);
+    assert_eq!(est2.unobserved_resident(), 0);
+
+    // Reading 3: Genuine accounting violation — immediate free is 27 GiB so
+    // `immediate_used = 21 GiB < resident = 23 GiB` with 0 compressed pages.
+    // Conservation cannot explain bytes missing from immediate RAM; must still
+    // report an accounting violation.
+    let t3 = t1 + Duration::from_secs(4);
+    let s3 = host_sample(t3, 27 * GB, 0, 17 * GB, 0);
+    let est3 = ledger.read(
+        ledger.sampled(t3),
+        crate::memory::supply::Reading::unified(&s3, wired_limit),
+    );
+    assert_eq!(est3.unobserved_resident(), 2 * GB);
+    assert_eq!(est3.accounting_violations(), 1);
+
+    ledger.change(|_| own_entry.freed(&own_entry.change(), 23 * GB, seismic::memory::Wiring::Wired));
 }

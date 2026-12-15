@@ -296,16 +296,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 self.restore_advances(requests, advances);
                 abort(self, priming, front);
                 return Err(match error {
-                    crate::SubmitError::Capacity(capacity) => {
-                        Unsubmitted::Refused(DomainError::Capacity(capacity))
-                    }
+                    crate::SubmitError::Capacity(capacity) => Unsubmitted::Refused(
+                        DomainError::Capacity(
+                            capacity.normalize_resource(self.resources.ledgers().has_separate_host()),
+                        ),
+                    ),
                     other => Unsubmitted::Failed(other.into()),
                 });
             }
         };
         let flight_requests = requests.iter().map(|(request, ..)| *request).collect::<Vec<_>>();
         let epochs = self.family.expert_bank().map(|bank| (bank.regime_epoch(), bank.bank_epoch()));
-        self.verify_turns.launched(&flight_requests, started, epochs);
+        let component_epoch = self.component_lifecycle_epoch();
+        self.verify_turns.launched(&flight_requests, started, epochs, component_epoch);
         let work = TargetWork {
             runnable: self.service_start(&flight_requests, started),
             verifies: operations.iter().any(|operation| self.verify_pass(operation)),
@@ -824,11 +827,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         &self,
         operations: &[Operation],
         ahead: &[Operation],
-    ) -> Result<Vec<Vec<u64>>, String> {
+    ) -> Result<Vec<Vec<Option<u64>>>, String> {
         let context = crate::operators::row_rule_context(&self.definition.decoder);
         if context == 0 {
             return Ok(vec![Vec::new(); operations.len()]);
         }
+        let blocking = self.definition.vision.is_some()
+            && crate::operators::row_rules(&self.definition.decoder)
+                .into_iter()
+                .any(|(_, hash)| hash.media == magnitude_family_contracts::NGramMedia::Blocking);
         operations
             .iter()
             .map(|operation| {
@@ -849,21 +856,26 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut end = ahead.first().map_or(*position, |(start, _)| *start);
-                let mut tokens = self.preceding_tokens(*request, end, context)?.to_vec();
+                let mut tokens = self.preceding_ngram_tokens(*request, end, context, blocking)?;
+                let spans = self.requests.get(request).map(|e| e.input.layout().spans()).unwrap_or(&[]);
                 for (at, fed) in ahead {
                     if at != end {
                         return Err("a chain's launches do not follow each other".into());
                     }
-                    tokens.extend_from_slice(fed);
+                    tokens.extend(fed.iter().enumerate().map(|(offset, token)| {
+                        let pos = at + offset;
+                        if blocking && spans.iter().any(|span| span.start <= pos && pos < span.end) {
+                            None
+                        } else {
+                            Some(u64::from(token.0))
+                        }
+                    }));
                     end += fed.len();
                 }
                 if end != *position {
                     return Err("a chained launch does not follow the launches before it".into());
                 }
-                Ok(tokens[tokens.len().saturating_sub(context)..]
-                    .iter()
-                    .map(|token| u64::from(token.0))
-                    .collect())
+                Ok(tokens[tokens.len().saturating_sub(context)..].to_vec())
             })
             .collect()
     }
@@ -1285,16 +1297,26 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 timing.finish.as_micros(),
             );
         }
-        // Finish already times result reads/materialization. Include that
-        // work in completed service without another timer or device wait.
-        for item in &mut pending {
-            item.physical_duration += timing.finish;
-        }
-        // The queued step's service starts where this flight's ends, so the
-        // finish is charged once: a backend whose reads queue behind the
-        // queued step waits in it for that step's device work.
+        // When a successor flight is already queued on the GPU stream,
+        // `finish_priming_work`, `finish_front`, and `read_to_host()` can wait
+        // behind the successor's GPU work. Split predecessor and successor
+        // service at `target_ended` (when this target flight's GPU work ended)
+        // so neither flight's duration is distorted (preventing artificially
+        // short plain_s samples from disabling speculative drafting).
         let selected = selected.into_iter().zip(guesses).collect::<Vec<_>>();
-        self.predecessor_selected(flight.id, &selected, finished);
+        let has_queued = self.predecessor_selected(flight.id, &selected, target_ended);
+        if has_queued {
+            let target_duration = target_ended.saturating_duration_since(flight.runnable);
+            for item in &mut pending {
+                item.physical_duration = target_duration;
+            }
+        } else {
+            // Finish already times result reads/materialization. Include that
+            // work in completed service without another timer or device wait.
+            for item in &mut pending {
+                item.physical_duration += timing.finish;
+            }
+        }
         self.target_timing = Some(timing);
         self.begin_host_turn(pending.iter().map(|item| item.request));
         if verified {
@@ -1304,7 +1326,13 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     bank.draft_window(estimated_seconds);
                 }
             }
-            self.verify_turns.begin(finish_started, epochs, pending.iter().map(|item| item.request).collect());
+            let component_epoch = self.component_lifecycle_epoch();
+            self.verify_turns.begin(
+                finish_started,
+                epochs,
+                component_epoch,
+                pending.iter().map(|item| item.request).collect(),
+            );
         }
         Ok(pending)
     }
@@ -1743,7 +1771,7 @@ pub(crate) fn indexer_history(
 /// the first that many, every block complete through the row (the
 /// model's `(position + 1) / rate` visible blocks less the accepted ones),
 /// and the block it completes, the last it reads, if any.
-fn advance_blocks(rate: usize, start: usize, position: usize) -> (usize, Option<usize>) {
+pub(crate) fn advance_blocks(rate: usize, start: usize, position: usize) -> (usize, Option<usize>) {
     let read = (position + 1) / rate - start / rate;
     (read, ((position + 1) % rate == 0).then(|| read - 1))
 }
